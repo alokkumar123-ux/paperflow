@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { Bricolage_Grotesque, JetBrains_Mono } from "next/font/google";
 import "./globals.css";
+import FirebaseAnalytics from "@/components/FirebaseAnalytics";
 
 const bricolage = Bricolage_Grotesque({
   subsets: ["latin"],
@@ -35,7 +36,7 @@ export default function RootLayout({
           }
         `}</style>
       </head>
-      <body>{children}</body>
+      <body><FirebaseAnalytics />{children}</body>
     </html>
   );
 }

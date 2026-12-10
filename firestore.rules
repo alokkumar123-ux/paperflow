@@ -1,37 +1,48 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    function isSuperAdmin() {
-      return exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
-             get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.role == 'super_admin';
+    function signedIn() { return request.auth != null; }
+    function admin() {
+      return signedIn() &&
+        get(/databases/$(database)/documents/paperflow_admins/$(request.auth.uid)).data.role == 'super_admin';
     }
-    
-    function isShopOwner(shopId) {
-      return exists(/databases/$(database)/documents/shops/$(shopId)) &&
-             (get(/databases/$(database)/documents/shops/$(shopId)).data.ownerEmail == request.auth.token.email ||
-              get(/databases/$(database)/documents/shops/$(shopId)).data.owner_email == request.auth.token.email);
+    function owner(shopId) {
+      return signedIn() &&
+        get(/databases/$(database)/documents/paperflow_shops/$(shopId)).data.ownerUid == request.auth.uid &&
+        !get(/databases/$(database)/documents/paperflow_shops/$(shopId)).data.get('isBlocked', false) &&
+        !get(/databases/$(database)/documents/paperflow_shops/$(shopId)).data.get('is_blocked', false);
     }
-
-    match /admins/{uid} {
-      allow read: if request.auth != null;
-      allow write: if isSuperAdmin() || request.auth.uid == uid;
+    match /paperflow_admins/{uid} {
+      allow get: if signedIn() && request.auth.uid == uid;
     }
-
-    match /shops/{shopId} {
-      allow read: if true;
-      allow create: if request.auth != null;
-      allow update, delete: if isSuperAdmin() || isShopOwner(shopId);
+    match /paperflow_shops/{shopId} {
+      allow read: if admin() || (signedIn() && resource.data.ownerUid == request.auth.uid);
+      allow create: if signedIn() && request.auth.token.firebase.sign_in_provider == 'password' &&
+        shopId == request.auth.uid && request.resource.data.ownerUid == request.auth.uid &&
+        request.resource.data.ownerEmail == request.auth.token.email &&
+        request.resource.data.keys().hasOnly(['ownerUid', 'ownerEmail', 'name', 'rateBw',
+          'rateColor', 'duplexDiscount', 'isOpen', 'createdAt']) &&
+        request.resource.data.rateBw == 2 && request.resource.data.rateColor == 10 &&
+        request.resource.data.duplexDiscount == 0.15 && request.resource.data.isOpen == true;
+      allow update: if (admin() || owner(shopId)) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'rateBw', 'rate_bw', 'rateColor', 'rate_color', 'duplexDiscount', 'duplex_discount', 'isOpen', 'is_open'
+        ]) &&
+        request.resource.data.rateBw is number && request.resource.data.rateBw >= 0 &&
+        request.resource.data.rateBw <= 10000 &&
+        request.resource.data.rateColor is number && request.resource.data.rateColor >= 0 &&
+        request.resource.data.rateColor <= 10000 &&
+        request.resource.data.duplexDiscount is number && request.resource.data.duplexDiscount >= 0 &&
+        request.resource.data.duplexDiscount <= 1;
     }
-
-    match /orders/{orderId} {
-      allow read: if true;
-      allow create: if true;
-      allow update: if request.auth != null || isSuperAdmin();
-      allow delete: if isSuperAdmin();
-    }
-
-    match /counters/{counterId} {
-      allow read, write: if true;
+    match /paperflow_orders/{orderId} {
+      allow get: if admin() || owner(resource.data.shopId) ||
+        (signedIn() && resource.data.customerUid == request.auth.uid);
+      allow list: if admin() || owner(resource.data.shopId);
+      allow update: if (admin() || owner(resource.data.shopId)) && (
+        (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['paymentStatus']) &&
+          request.resource.data.paymentStatus == 'paid_offline' && resource.data.status != 'completed')
+      );
     }
   }
 }

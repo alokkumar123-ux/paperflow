@@ -4,16 +4,16 @@ export const dynamic = "force-dynamic";
 
 import { useState, useEffect } from "react";
 import Link from "next/link";
-import { db } from "@/lib/firebase";
+import { auth, db } from "@/lib/firebase";
+import { onAuthStateChanged, signInWithEmailAndPassword } from "firebase/auth";
+import { collections } from "@/lib/collections";
+import { authPost } from "@/lib/auth-fetch";
 import {
   collection,
   onSnapshot,
-  addDoc,
   updateDoc,
-  deleteDoc,
   doc,
   query,
-  serverTimestamp,
 } from "firebase/firestore";
 import { QRCodeCanvas } from "qrcode.react";
 import {
@@ -64,6 +64,25 @@ export default function SuperAdminSecretPage() {
   const [searchTerm, setSearchTerm] = useState("");
   const [showAddModal, setShowAddModal] = useState(false);
   const [loadingData, setLoadingData] = useState(true);
+  const [adminAllowed, setAdminAllowed] = useState(false);
+  const [adminEmail, setAdminEmail] = useState("");
+  const [adminPassword, setAdminPassword] = useState("");
+  const [accessMessage, setAccessMessage] = useState("");
+  useEffect(() => {
+    let unsubscribeRole: (() => void) | undefined;
+    const unsubscribeAuth = onAuthStateChanged(auth, (user) => {
+      unsubscribeRole?.();
+      setAdminAllowed(false);
+      if (user) {
+        unsubscribeRole = onSnapshot(doc(db, collections.admins, user.uid), (snapshot) => {
+          const allowed = snapshot.get("role") === "super_admin";
+          setAdminAllowed(allowed);
+          setAccessMessage(allowed ? "" : "This account does not have administrator access.");
+        }, () => setAccessMessage("Could not verify administrator access."));
+      }
+    });
+    return () => { unsubscribeAuth(); unsubscribeRole?.(); };
+  }, []);
   const [actionLoadingShopId, setActionLoadingShopId] = useState<string | null>(null);
   const [deleteShopTarget, setDeleteShopTarget] = useState<Shop | null>(null);
 
@@ -78,7 +97,8 @@ export default function SuperAdminSecretPage() {
 
   // Real-time listener for shops
   useEffect(() => {
-    const qShops = query(collection(db, "shops"));
+    if (!adminAllowed) return;
+    const qShops = query(collection(db, collections.shops));
     const unsubShops = onSnapshot(qShops, (snapshot) => {
       const items: Shop[] = [];
       snapshot.forEach((d) => {
@@ -100,7 +120,7 @@ export default function SuperAdminSecretPage() {
       setLoadingData(false);
     });
 
-    const qOrders = query(collection(db, "orders"));
+    const qOrders = query(collection(db, collections.orders));
     const unsubOrders = onSnapshot(qOrders, (snapshot) => {
       const ords: Order[] = [];
       snapshot.forEach((d) => {
@@ -120,12 +140,12 @@ export default function SuperAdminSecretPage() {
       unsubShops();
       unsubOrders();
     };
-  }, []);
+  }, [adminAllowed]);
 
   const handleToggleStatus = async (shop: Shop) => {
     setActionLoadingShopId(shop.id);
     try {
-      await updateDoc(doc(db, "shops", shop.id), {
+      await updateDoc(doc(db, collections.shops, shop.id), {
         isOpen: !shop.isOpen,
         is_open: !shop.isOpen,
       });
@@ -138,121 +158,36 @@ export default function SuperAdminSecretPage() {
 
   const handleToggleBlock = async (shop: Shop) => {
     setActionLoadingShopId(shop.id);
-    const nextBlocked = !shop.isBlocked;
     try {
-      const res = await fetch("/api/admin/manage-shop", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ shopId: shop.id, action: nextBlocked ? "block" : "unblock" }),
-      });
-      if (!res.ok) throw new Error("API call failed");
-    } catch (err) {
-      // Fallback to client-side Firestore update
-      try {
-        await updateDoc(doc(db, "shops", shop.id), {
-          isBlocked: nextBlocked,
-          is_blocked: nextBlocked,
-        });
-      } catch (fallbackErr: any) {
-        alert("Failed to update block status: " + fallbackErr.message);
-      }
-    } finally {
-      setActionLoadingShopId(null);
-    }
+      await authPost("/api/admin/manage-shop", { shopId: shop.id, action: shop.isBlocked ? "unblock" : "block" });
+    } catch (error) { alert(error instanceof Error ? error.message : "Could not update the shop."); }
+    finally { setActionLoadingShopId(null); }
   };
 
   const handleConfirmDelete = async () => {
     if (!deleteShopTarget) return;
-    const targetId = deleteShopTarget.id;
-    setActionLoadingShopId(targetId);
+    setActionLoadingShopId(deleteShopTarget.id);
     try {
-      const res = await fetch("/api/admin/manage-shop", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ shopId: targetId, action: "delete" }),
-      });
-      if (!res.ok) throw new Error("API delete failed");
+      await authPost("/api/admin/manage-shop", { shopId: deleteShopTarget.id, action: "delete" });
       setDeleteShopTarget(null);
-    } catch (err) {
-      // Fallback to client-side delete
-      try {
-        await deleteDoc(doc(db, "shops", targetId));
-        setDeleteShopTarget(null);
-      } catch (fallbackErr: any) {
-        alert("Failed to delete shop: " + fallbackErr.message);
-      }
-    } finally {
-      setActionLoadingShopId(null);
-    }
+    } catch (error) { alert(error instanceof Error ? error.message : "Could not remove the shop."); }
+    finally { setActionLoadingShopId(null); }
   };
 
-  const handleCreateShop = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!newShopName.trim() || !newOwnerEmail.trim()) return;
-
+  const handleCreateShop = async (event: React.FormEvent) => {
+    event.preventDefault();
     setIsSubmitting(true);
     try {
-      const res = await fetch("/api/admin/create-shop", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          name: newShopName.trim(),
-          ownerEmail: newOwnerEmail.trim(),
-          ownerPassword: newOwnerPassword.trim(),
-          rateBw: parseFloat(newRateBw) || 2.0,
-          rateColor: parseFloat(newRateColor) || 10.0,
-          duplexDiscount: parseFloat(newDiscount) || 0.1,
-        }),
+      await authPost("/api/admin/create-shop", {
+        name: newShopName, ownerEmail: newOwnerEmail, ownerPassword: newOwnerPassword,
+        rateBw: Number(newRateBw), rateColor: Number(newRateColor), duplexDiscount: Number(newDiscount),
       });
-
-      if (!res.ok) {
-        // Fallback to direct client-side Firestore write
-        await addDoc(collection(db, "shops"), {
-          name: newShopName.trim(),
-          ownerEmail: newOwnerEmail.trim(),
-          owner_email: newOwnerEmail.trim(),
-          ownerPassword: newOwnerPassword.trim(),
-          rateBw: parseFloat(newRateBw) || 2.0,
-          rate_bw: parseFloat(newRateBw) || 2.0,
-          rateColor: parseFloat(newRateColor) || 10.0,
-          rate_color: parseFloat(newRateColor) || 10.0,
-          duplexDiscount: parseFloat(newDiscount) || 0.1,
-          duplex_discount: parseFloat(newDiscount) || 0.1,
-          isOpen: true,
-          is_open: true,
-          createdAt: serverTimestamp(),
-        });
-      }
-
       setNewShopName("");
       setNewOwnerEmail("");
       setNewOwnerPassword("");
       setShowAddModal(false);
-    } catch (err) {
-      console.error("Failed to create shop:", err);
-      // Fallback
-      try {
-        await addDoc(collection(db, "shops"), {
-          name: newShopName.trim(),
-          ownerEmail: newOwnerEmail.trim(),
-          owner_email: newOwnerEmail.trim(),
-          ownerPassword: newOwnerPassword.trim(),
-          rateBw: parseFloat(newRateBw) || 2.0,
-          rateColor: parseFloat(newRateColor) || 10.0,
-          duplexDiscount: parseFloat(newDiscount) || 0.1,
-          isOpen: true,
-          createdAt: serverTimestamp(),
-        });
-        setNewShopName("");
-        setNewOwnerEmail("");
-        setNewOwnerPassword("");
-        setShowAddModal(false);
-      } catch (fallbackErr) {
-        alert("Failed to create shop. Please try again.");
-      }
-    } finally {
-      setIsSubmitting(false);
-    }
+    } catch (error) { alert(error instanceof Error ? error.message : "Could not create the shop."); }
+    finally { setIsSubmitting(false); }
   };
 
   const downloadQrCode = (shopId: string, shopName: string) => {
@@ -283,6 +218,22 @@ export default function SuperAdminSecretPage() {
 
   const totalRevenue = orders.reduce((sum, o) => sum + (o.amount || 0), 0);
   const activeOrders = orders.filter((o) => o.status === "queued" || o.status === "printing");
+
+  if (!adminAllowed) return (
+    <main className="grid min-h-screen place-items-center p-4">
+      <form className="w-full max-w-sm space-y-4 rounded-xl border bg-white p-6" onSubmit={async (event) => {
+        event.preventDefault();
+        try { await signInWithEmailAndPassword(auth, adminEmail.trim(), adminPassword); }
+        catch { setAccessMessage("Could not sign in. Check your credentials."); }
+      }}>
+        <h1 className="text-xl font-black">PaperFlow administrator sign in</h1>
+        <label className="block text-sm">Email<input type="email" autoComplete="username" required className="block w-full rounded border p-2" value={adminEmail} onChange={(event) => setAdminEmail(event.target.value)} /></label>
+        <label className="block text-sm">Password<input type="password" autoComplete="current-password" required className="block w-full rounded border p-2" value={adminPassword} onChange={(event) => setAdminPassword(event.target.value)} /></label>
+        {accessMessage && <p role="alert" className="text-sm text-rose-700">{accessMessage}</p>}
+        <button className="rounded bg-neutral-900 px-4 py-2 font-bold text-white">Sign in</button>
+      </form>
+    </main>
+  );
 
   return (
     <div className="min-h-screen paper-grid bg-[var(--background)] text-[#191919] flex flex-col font-sans">

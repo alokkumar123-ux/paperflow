@@ -4,8 +4,10 @@ export const dynamic = "force-dynamic";
 
 import { useState, useEffect, use } from "react";
 import Link from "next/link";
-import { db } from "@/lib/firebase";
-import { doc, onSnapshot, getDoc } from "firebase/firestore";
+import { auth, db } from "@/lib/firebase";
+import { doc, onSnapshot } from "firebase/firestore";
+import { onAuthStateChanged } from "firebase/auth";
+import { collections } from "@/lib/collections";
 import { QRCodeCanvas } from "qrcode.react";
 import {
   FileText,
@@ -63,7 +65,11 @@ export default function TicketOrderPage({
     if (!orderId) return;
 
     // Real-time listener for order status
-    const unsub = onSnapshot(doc(db, "orders", orderId), async (snap) => {
+    let unsubscribeOrder: (() => void) | undefined;
+    const unsubscribeAuth = onAuthStateChanged(auth, (user) => {
+      unsubscribeOrder?.();
+      if (!user) { setOrder(null); setLoading(false); return; }
+      unsubscribeOrder = onSnapshot(doc(db, collections.orders, orderId), async (snap) => {
       if (snap.exists()) {
         const data = snap.data();
         const ord: Order = {
@@ -87,19 +93,18 @@ export default function TicketOrderPage({
 
         if (ord.shopId) {
           try {
-            const shopSnap = await getDoc(doc(db, "shops", ord.shopId));
-            if (shopSnap.exists()) {
-              setShop(shopSnap.data() as Shop);
-            }
+            const response = await fetch(`/api/shops/${encodeURIComponent(ord.shopId)}`);
+            if (response.ok) setShop(await response.json());
           } catch (e) {
             console.warn(e);
           }
         }
-      }
+      } else setOrder(null);
       setLoading(false);
+      }, () => { setOrder(null); setLoading(false); });
     });
 
-    return () => unsub();
+    return () => { unsubscribeAuth(); unsubscribeOrder?.(); };
   }, [orderId]);
 
   if (loading) {

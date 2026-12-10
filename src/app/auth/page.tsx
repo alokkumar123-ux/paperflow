@@ -9,6 +9,7 @@ import {
   createUserWithEmailAndPassword,
 } from "firebase/auth";
 import { doc, setDoc, collection, query, where, getDocs } from "firebase/firestore";
+import { collections } from "@/lib/collections";
 import { ArrowLeft, Lock, Mail, Store, Loader2 } from "lucide-react";
 
 export default function AuthPage() {
@@ -27,11 +28,11 @@ export default function AuthPage() {
     // Standard Firebase Auth for Shop Owners
     try {
       if (isSignUp) {
-        const userCredential = await createUserWithEmailAndPassword(auth, email, password);
+        const userCredential = await createUserWithEmailAndPassword(auth, email.trim(), password);
         const user = userCredential.user;
-        await setDoc(doc(db, "shops", user.uid), {
+        await setDoc(doc(db, collections.shops, user.uid), {
           ownerEmail: user.email,
-          owner_email: user.email,
+          ownerUid: user.uid,
           name: "My Print Shop",
           rateBw: 2.0,
           rateColor: 10.0,
@@ -41,40 +42,13 @@ export default function AuthPage() {
         });
         router.push(`/dashboard/${user.uid}`);
       } else {
-        try {
-          const userCredential = await signInWithEmailAndPassword(auth, email.trim(), password.trim());
-          const user = userCredential.user;
-
-          // Find the shop owned by this user
-          const q = query(collection(db, "shops"), where("ownerEmail", "==", email.trim().toLowerCase()));
-          const snap = await getDocs(q);
-          const shopId = !snap.empty ? snap.docs[0].id : user.uid;
-
-          router.push(`/dashboard/${shopId}`);
+        const { user } = await signInWithEmailAndPassword(auth, email.trim(), password);
+        const shops = await getDocs(query(collection(db, collections.shops), where("ownerUid", "==", user.uid)));
+        if (shops.empty) {
+          setError("No shop is linked to this account. Ask your PaperFlow administrator.");
           return;
-        } catch (signInErr: any) {
-          // Fallback: Check if shop was registered by Super Admin with this ownerEmail and ownerPassword
-          const q = query(
-            collection(db, "shops"),
-            where("ownerEmail", "==", email.trim().toLowerCase())
-          );
-          const snap = await getDocs(q);
-          if (!snap.empty) {
-            const shopDoc = snap.docs[0];
-            const data = shopDoc.data();
-            if (data.ownerPassword === password.trim()) {
-              // Valid credentials set by Super Admin! Auto-register in Firebase Auth
-              try {
-                await createUserWithEmailAndPassword(auth, email.trim(), password.trim());
-              } catch (regErr) {
-                // If user exists, ignore
-              }
-              router.push(`/dashboard/${shopDoc.id}`);
-              return;
-            }
-          }
-          throw signInErr;
         }
+        router.push(`/dashboard/${shops.docs[0].id}`);
       }
     } catch (err: any) {
       console.error(err);

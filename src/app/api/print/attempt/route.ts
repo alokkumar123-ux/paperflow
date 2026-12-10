@@ -1,0 +1,88 @@
+import { randomUUID } from "node:crypto";
+import { FieldValue } from "firebase-admin/firestore";
+import { collections } from "@/lib/collections";
+import { adminDb } from "@/lib/firebase-admin";
+import { orderFiles, signedFile } from "@/lib/order-files";
+import { apiError, RequestError, requireOrder } from "@/lib/server-access";
+import type { PrintDocument, PrintOptions } from "@/lib/print-options";
+
+const duration = 5 * 60_000;
+
+export async function POST(request: Request) {
+  try {
+    const { orderId, printer, confirmRetry } = await request.json();
+    const { ref, order, user } = await requireOrder(request, orderId);
+    if (typeof printer !== "string" || !printer.trim() || printer.length > 255) {
+      throw new RequestError(400, "Choose an installed printer.");
+    }
+    if (order.status !== "queued") throw new RequestError(409, "This order is no longer queued.");
+    const id = randomUUID();
+    const expiresAt = Date.now() + duration;
+    const attemptRef = adminDb.collection(collections.printAttempts).doc(id);
+    const options: PrintOptions = {
+      copies: Number(order.copies),
+      colorType: order.color === "color" ? "color" : "grayscale",
+      duplex: order.sides === "duplex" ? "long-edge" : "one-sided",
+      jobName: `PaperFlow ${String(order.ticketNumber).slice(0, 50)} ${id.slice(0, 8)}`,
+    };
+    if (!Number.isInteger(options.copies) || options.copies < 1 || options.copies > 100) {
+      throw new RequestError(409, "This order has an invalid copy count.");
+    }
+    const files = orderFiles(order);
+    if (!files.length || files.some((file) => !file.format || !file.path)) {
+      throw new RequestError(409, "This order contains a file that needs to be uploaded as PDF, PNG or JPEG.");
+    }
+    const data = await Promise.all(files.map(async (file): Promise<PrintDocument> => ({
+      type: "pixel", format: file.format!, flavor: "file",
+      data: await signedFile(file.path, order.shopId, expiresAt),
+      ...(file.format === "pdf" && file.pageRange ? { options: { pageRanges: file.pageRange } } : {}),
+    })));
+
+    await adminDb.runTransaction(async (tx) => {
+      const current = (await tx.get(ref)).data();
+      if (current?.status !== "queued") throw new RequestError(409, "This order is no longer queued.");
+      if (current.printAttempt?.state === "active" && current.printAttempt.expiresAt > Date.now()) {
+        throw new RequestError(409, "This order already has a print attempt in progress.");
+      }
+      if (current.printAttempt && current.printAttempt.state !== "failed" && confirmRetry !== true) {
+        throw new RequestError(409, "Check the Windows printer queue, then confirm a reprint.");
+      }
+      tx.create(attemptRef, {
+        orderId, uid: user.uid, shopId: order.shopId, printer, options, data,
+        signed: 0, state: "active", expiresAt: new Date(expiresAt), createdAt: FieldValue.serverTimestamp(),
+      });
+      tx.update(ref, { printAttempt: { id, state: "active", expiresAt }, updatedAt: FieldValue.serverTimestamp() });
+    });
+    return Response.json({ id, options, data }, { headers: { "Cache-Control": "no-store" } });
+  } catch (error) { return apiError(error); }
+}
+
+export async function PATCH(request: Request) {
+  try {
+    const { orderId, attemptId, submitted, acknowledgement } = await request.json();
+    const { ref, user } = await requireOrder(request, orderId);
+    if (typeof attemptId !== "string" || !/^[0-9a-f-]{36}$/.test(attemptId) || !Number.isInteger(submitted) || submitted < 0) {
+      throw new RequestError(400, "Invalid print result.");
+    }
+    const attempt = adminDb.collection(collections.printAttempts).doc(attemptId);
+    const state = await adminDb.runTransaction(async (tx) => {
+      const [orderSnap, attemptSnap] = await Promise.all([tx.get(ref), tx.get(attempt)]);
+      const current = orderSnap.data();
+      const job = attemptSnap.data();
+      if (!job || job.uid !== user.uid || job.orderId !== orderId || current?.printAttempt?.id !== attemptId) {
+        throw new RequestError(409, "Print attempt no longer matches this order.");
+      }
+      if (job.state !== "active") return job.state;
+      if (submitted > job.signed || submitted > job.data.length) throw new RequestError(400, "Invalid print result.");
+      const state = acknowledgement === "sent" && submitted === job.data.length ? "sent" :
+        job.signed > 0 ? "unknown" : "failed";
+      tx.update(attempt, { state, submitted, finishedAt: FieldValue.serverTimestamp(), data: FieldValue.delete() });
+      tx.update(ref, {
+        printAttempt: { id: attemptId, state, submitted, expiresAt: current.printAttempt.expiresAt },
+        ...(state === "sent" ? { status: "printing" } : {}), updatedAt: FieldValue.serverTimestamp(),
+      });
+      return state;
+    });
+    return Response.json({ state });
+  } catch (error) { return apiError(error); }
+}

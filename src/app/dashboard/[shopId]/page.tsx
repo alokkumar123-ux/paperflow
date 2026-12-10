@@ -2,9 +2,13 @@
 
 export const dynamic = "force-dynamic";
 
-import { useState, useEffect, use } from "react";
+import { useState, useEffect, use, useRef } from "react";
 import Link from "next/link";
-import { db } from "@/lib/firebase";
+import { auth, db } from "@/lib/firebase";
+import { onAuthStateChanged, signOut, type User as FirebaseUser } from "firebase/auth";
+import { collections } from "@/lib/collections";
+import { authFetch, authPost } from "@/lib/auth-fetch";
+import { connectPrinter, inspectPrinter, sendPrintDocuments, sendTestPage } from "@/lib/qz-client";
 import {
   collection,
   query,
@@ -12,8 +16,6 @@ import {
   onSnapshot,
   doc,
   updateDoc,
-  orderBy,
-  getDocs,
 } from "firebase/firestore";
 import {
   Store,
@@ -32,7 +34,6 @@ import {
   Loader2,
   Lock,
   AlertTriangle,
-  Usb,
   X,
 } from "lucide-react";
 
@@ -64,6 +65,7 @@ interface Order {
   paymentStatus: "unpaid" | "paid_offline";
   status: "queued" | "printing" | "ready" | "completed";
   createdAt?: any;
+  printAttempt?: { id: string; state: string; expiresAt: number };
 }
 
 interface Shop {
@@ -74,7 +76,6 @@ interface Shop {
   rateBw: number;
   rateColor: number;
   duplexDiscount: number;
-  printerName?: string;
 }
 
 export default function DashboardShopPage({
@@ -94,82 +95,70 @@ export default function DashboardShopPage({
   const [isSavingRates, setIsSavingRates] = useState(false);
   const [isTogglingOpen, setIsTogglingOpen] = useState(false);
 
-  // Connected printer state & WebUSB
-  const [usbPrinterName, setUsbPrinterName] = useState<string | null>(null);
+  const [user, setUser] = useState<FirebaseUser | null>(null);
+  const [accessError, setAccessError] = useState("");
+  const [notice, setNotice] = useState("");
   const [showPrinterModal, setShowPrinterModal] = useState(false);
   const [selectedPrinterInput, setSelectedPrinterInput] = useState("");
-  const [isDetectingUsb, setIsDetectingUsb] = useState(false);
-  const [isSavingPrinter, setIsSavingPrinter] = useState(false);
+  const [activePrinter, setActivePrinter] = useState("");
+  const [printers, setPrinters] = useState<string[]>([]);
+  const [setupBusy, setSetupBusy] = useState(false);
+  const [setupMessage, setSetupMessage] = useState("");
+  const printBusy = useRef(false);
 
-  // Detect paired WebUSB printer on mount
+  useEffect(() => onAuthStateChanged(auth, (account) => {
+    setUser(account);
+    if (!account) {
+      setAccessError("Sign in to open the shop dashboard.");
+      setLoadingShop(false);
+    }
+  }), []);
+
   useEffect(() => {
-    if (typeof window !== "undefined" && "usb" in navigator) {
-      (navigator as any).usb
-        .getDevices()
-        .then((devices: any[]) => {
-          if (devices.length > 0) {
-            const prod = devices[0].productName || devices[0].manufacturerName;
-            if (prod) setUsbPrinterName(prod);
-          }
-        })
-        .catch(() => {});
-
-      const handleConnect = (e: any) => {
-        const prod = e.device?.productName || e.device?.manufacturerName;
-        if (prod) setUsbPrinterName(prod);
-      };
-      const handleDisconnect = () => {
-        setUsbPrinterName(null);
-      };
-
-      (navigator as any).usb.addEventListener("connect", handleConnect);
-      (navigator as any).usb.addEventListener("disconnect", handleDisconnect);
-
-      return () => {
-        (navigator as any).usb.removeEventListener("connect", handleConnect);
-        (navigator as any).usb.removeEventListener("disconnect", handleDisconnect);
-      };
-    }
-  }, []);
-
-  const handleDetectUsbPrinter = async () => {
-    if (typeof window !== "undefined" && "usb" in navigator) {
-      setIsDetectingUsb(true);
-      try {
-        const device = await (navigator as any).usb.requestDevice({ filters: [] });
-        const name = device.productName || device.manufacturerName || "USB Printer";
-        setUsbPrinterName(name);
-        setSelectedPrinterInput(name);
-        if (currentShop) {
-          await updateDoc(doc(db, "shops", currentShop.id), { printerName: name });
-        }
-      } catch (err: any) {
-        if (err.name !== "NotFoundError") {
-          console.error("USB detection error:", err);
-        }
-      } finally {
-        setIsDetectingUsb(false);
-      }
-    } else {
-      alert("WebUSB is not supported in this browser. Please use Chrome or Edge, or select your printer from the list below.");
-    }
-  };
-
-  const handleSavePrinterName = async (nameToSave: string) => {
-    if (!currentShop || !nameToSave.trim()) return;
-    setIsSavingPrinter(true);
     try {
-      await updateDoc(doc(db, "shops", currentShop.id), {
-        printerName: nameToSave.trim(),
-      });
+      const saved = localStorage.getItem(`paperflow-printer:${shopId}`) || "";
+      setActivePrinter(saved);
+      setSelectedPrinterInput(saved);
+    } catch {}
+  }, [shopId]);
+
+  async function loadPrinters() {
+    setSetupBusy(true);
+    setSetupMessage("");
+    try {
+      const qz = await connectPrinter(shopId);
+      const installed = await qz.printers.find();
+      setPrinters(installed);
+      if (!installed.includes(selectedPrinterInput)) setSelectedPrinterInput(installed[0] || "");
+      if (!installed.length) setSetupMessage("No installed printers were found.");
+    } catch (error) {
+      setSetupMessage(error instanceof Error ? error.message : "Could not find printers.");
+    } finally { setSetupBusy(false); }
+  }
+
+  async function testPrinter() {
+    setSetupBusy(true);
+    setSetupMessage("");
+    try {
+      const qz = await connectPrinter(shopId);
+      await inspectPrinter(qz, selectedPrinterInput);
+      await sendTestPage(qz, selectedPrinterInput);
+      setSetupMessage("Test page sent. Check the printer output, then save this printer.");
+    } catch (error) {
+      setSetupMessage(error instanceof Error ? error.message : "Test print failed.");
+    } finally { setSetupBusy(false); }
+  }
+
+  function savePrinter() {
+    if (!printers.includes(selectedPrinterInput)) return;
+    try {
+      localStorage.setItem(`paperflow-printer:${shopId}`, selectedPrinterInput);
+      setActivePrinter(selectedPrinterInput);
       setShowPrinterModal(false);
-    } catch (e) {
-      console.error(e);
-      alert("Failed to save printer name");
-    } finally {
-      setIsSavingPrinter(false);
+    } catch {
+      setSetupMessage("This browser blocked saving. Allow site storage and try again.");
     }
-  };
+  }
 
   // Rate editor state
   const [rateBw, setRateBw] = useState(2.0);
@@ -179,91 +168,40 @@ export default function DashboardShopPage({
   // Printer action state
   const [checkingPrinterForOrderId, setCheckingPrinterForOrderId] = useState<string | null>(null);
 
-  // 1. Fetch & Listen to Shop
   useEffect(() => {
-    if (!shopId) return;
-
-    if (shopId === "default") {
-      // Find first shop or create listener
-      const q = query(collection(db, "shops"));
-      const unsub = onSnapshot(q, (snap) => {
-        if (!snap.empty) {
-          const first = snap.docs[0];
-          const data = first.data();
-          setCurrentShop({
-            id: first.id,
-            name: data.name || "Main Print Shop",
-            isOpen: data.isOpen ?? data.is_open ?? true,
-            isBlocked: data.isBlocked ?? data.is_blocked ?? false,
-            rateBw: data.rateBw ?? data.rate_bw ?? 2.0,
-            rateColor: data.rateColor ?? data.rate_color ?? 10.0,
-            duplexDiscount: data.duplexDiscount ?? data.duplex_discount ?? 0.15,
-            printerName: data.printerName || "EPSON L380 Series",
-          });
-          setRateBw(data.rateBw ?? data.rate_bw ?? 2.0);
-          setRateColor(data.rateColor ?? data.rate_color ?? 10.0);
-          setDuplexDiscount(data.duplexDiscount ?? data.duplex_discount ?? 0.15);
-        } else {
-          setCurrentShop({
-            id: "default",
-            name: "Campus Print Hub",
-            isOpen: true,
-            isBlocked: false,
-            rateBw: 2.0,
-            rateColor: 10.0,
-            duplexDiscount: 0.15,
-            printerName: "EPSON L380 Series",
-          });
-        }
+    if (!user) return;
+    setLoadingShop(true);
+    setAccessError("");
+    return onSnapshot(doc(db, collections.shops, shopId), (snap) => {
+      const data = snap.data();
+      if (!data) {
+        setAccessError("This shop could not be found.");
         setLoadingShop(false);
-      });
-      return () => unsub();
-    } else {
-      const unsub = onSnapshot(doc(db, "shops", shopId), (snap) => {
-        if (snap.exists()) {
-          const data = snap.data();
-          setCurrentShop({
-            id: snap.id,
-            name: data.name || "Print Shop",
-            isOpen: data.isOpen ?? data.is_open ?? true,
-            isBlocked: data.isBlocked ?? data.is_blocked ?? false,
-            rateBw: data.rateBw ?? data.rate_bw ?? 2.0,
-            rateColor: data.rateColor ?? data.rate_color ?? 10.0,
-            duplexDiscount: data.duplexDiscount ?? data.duplex_discount ?? 0.15,
-            printerName: data.printerName || "EPSON L380 Series",
-          });
-          setRateBw(data.rateBw ?? data.rate_bw ?? 2.0);
-          setRateColor(data.rateColor ?? data.rate_color ?? 10.0);
-          setDuplexDiscount(data.duplexDiscount ?? data.duplex_discount ?? 0.15);
-        } else {
-          setCurrentShop({
-            id: shopId,
-            name: "Campus Print Hub",
-            isOpen: true,
-            isBlocked: false,
-            rateBw: 2.0,
-            rateColor: 10.0,
-            duplexDiscount: 0.15,
-            printerName: "EPSON L380 Series",
-          });
-        }
-        setLoadingShop(false);
-      });
-      return () => unsub();
-    }
-  }, [shopId]);
+        return;
+      }
+      const shop = {
+        id: snap.id, name: data.name || "Print Shop",
+        isOpen: data.isOpen ?? data.is_open ?? true,
+        isBlocked: !!(data.isBlocked || data.is_blocked),
+        rateBw: data.rateBw ?? data.rate_bw ?? 2,
+        rateColor: data.rateColor ?? data.rate_color ?? 10,
+        duplexDiscount: data.duplexDiscount ?? data.duplex_discount ?? 0.15,
+      };
+      setCurrentShop(shop);
+      setRateBw(shop.rateBw);
+      setRateColor(shop.rateColor);
+      setDuplexDiscount(shop.duplexDiscount);
+      setLoadingShop(false);
+    }, () => {
+      setAccessError("You do not have access to this shop.");
+      setLoadingShop(false);
+    });
+  }, [shopId, user]);
 
   // 2. Real-time Firestore Queue Listener
   useEffect(() => {
-    const targetShopId = currentShop?.id || shopId;
-    if (!targetShopId) return;
-
-    let q;
-    if (targetShopId === "default") {
-      q = query(collection(db, "orders"));
-    } else {
-      q = query(collection(db, "orders"), where("shopId", "==", targetShopId));
-    }
+    if (!user || currentShop?.id !== shopId || currentShop.isBlocked) return;
+    const q = query(collection(db, collections.orders), where("shopId", "==", shopId));
 
     const unsub = onSnapshot(q, (snapshot) => {
       const ords: Order[] = [];
@@ -286,6 +224,7 @@ export default function DashboardShopPage({
           notes: data.notes,
           paymentStatus: data.paymentStatus || "unpaid",
           status: data.status || "queued",
+          printAttempt: data.printAttempt,
           createdAt: data.createdAt,
         });
       });
@@ -293,16 +232,16 @@ export default function DashboardShopPage({
       // Sort client-side by status or date
       ords.sort((a, b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0));
       setOrders(ords);
-    });
+    }, () => setNotice("Could not load this shop’s order queue."));
 
     return () => unsub();
-  }, [currentShop?.id, shopId]);
+  }, [currentShop?.id, currentShop?.isBlocked, shopId, user]);
 
   const handleToggleOpen = async () => {
     if (!currentShop) return;
     setIsTogglingOpen(true);
     try {
-      await updateDoc(doc(db, "shops", currentShop.id), {
+      await updateDoc(doc(db, collections.shops, currentShop.id), {
         isOpen: !currentShop.isOpen,
         is_open: !currentShop.isOpen,
       });
@@ -318,7 +257,7 @@ export default function DashboardShopPage({
     if (!currentShop) return;
     setIsSavingRates(true);
     try {
-      await updateDoc(doc(db, "shops", currentShop.id), {
+      await updateDoc(doc(db, collections.shops, currentShop.id), {
         rateBw,
         rate_bw: rateBw,
         rateColor,
@@ -338,21 +277,16 @@ export default function DashboardShopPage({
   // Status transitions
   const handleStatusChange = async (orderId: string, newStatus: Order["status"]) => {
     setUpdatingOrderId(orderId);
+    setNotice("");
     try {
       if (newStatus === "completed") {
         // Trigger server cleanup to delete file from Firebase Storage
-        await fetch("/api/orders/cleanup", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ orderId }),
-        });
+        await authPost("/api/orders/cleanup", { orderId });
       } else {
-        await updateDoc(doc(db, "orders", orderId), {
-          status: newStatus,
-        });
+        await authPost("/api/orders/ready", { orderId, confirmed: true });
       }
-    } catch (e) {
-      console.error(e);
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "Could not update this order.");
     } finally {
       setUpdatingOrderId(null);
     }
@@ -361,7 +295,7 @@ export default function DashboardShopPage({
   const handleConfirmCash = async (orderId: string) => {
     setUpdatingOrderId(orderId);
     try {
-      await updateDoc(doc(db, "orders", orderId), {
+      await updateDoc(doc(db, collections.orders, orderId), {
         paymentStatus: "paid_offline",
       });
     } catch (e) {
@@ -371,23 +305,66 @@ export default function DashboardShopPage({
     }
   };
 
-  const handleStartPrinting = async (order: Order) => {
-    setCheckingPrinterForOrderId(order.id);
+  async function downloadFile(orderId: string, index: number) {
+    setNotice("");
     try {
-      // 1. Mark as printing in Firestore immediately
-      await updateDoc(doc(db, "orders", order.id), {
-        status: "printing",
-      });
+      const response = await authPost("/api/orders/file", { orderId, index });
+      const { url } = await response.json();
+      const link = document.createElement("a");
+      link.href = url;
+      link.rel = "noopener noreferrer";
+      link.click();
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "Could not download this file.");
+    }
+  }
 
-      // 2. Open document in a new tab for printing
-      const fileToPrint = order.fileDownloadUrl || order.files?.[0]?.url;
-      if (fileToPrint) {
-        window.open(fileToPrint, "_blank");
+  const handleStartPrinting = async (order: Order) => {
+    if (printBusy.current) return;
+    if (!activePrinter) {
+      setShowPrinterModal(true);
+      return;
+    }
+    const attempt = order.printAttempt;
+    const expired = attempt?.state === "active" && attempt.expiresAt <= Date.now();
+    if (attempt?.state === "active" && !expired) {
+      setNotice("This order already has a print attempt in progress.");
+      return;
+    }
+    const retry = expired || attempt?.state === "unknown";
+    if (retry && !window.confirm("Check the Windows printer queue and printed pages first. Reprint this entire order?")) return;
+    printBusy.current = true;
+    setCheckingPrinterForOrderId(order.id);
+    setNotice("");
+    let attemptId: string | undefined;
+    let submitted = 0;
+    let sent = false;
+    const report = () => authFetch("/api/print/attempt", {
+      method: "PATCH", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ orderId: order.id, attemptId, submitted, acknowledgement: sent ? "sent" : "error" }),
+    });
+    try {
+      const qz = await connectPrinter(shopId);
+      await inspectPrinter(qz, activePrinter);
+      const job = await (await authPost("/api/print/attempt", {
+        orderId: order.id, printer: activePrinter, confirmRetry: retry,
+      })).json();
+      attemptId = job.id;
+      await sendPrintDocuments(qz, activePrinter, job, (count) => { submitted = count; });
+      sent = true;
+      await report();
+      setNotice(`${order.ticketNumber} sent to printer. Check the output before marking ready.`);
+    } catch (error) {
+      let state: string | undefined;
+      if (attemptId) {
+        try { state = (await (await report()).json()).state; }
+        catch { state = "unknown"; }
       }
-    } catch (err: any) {
-      console.error("Print error:", err);
-      alert("Failed to start printing: " + (err?.message || "Unknown error"));
+      if (state === "sent") setNotice(`${order.ticketNumber} sent to printer.`);
+      else if (state === "unknown") setNotice("Check the Windows printer queue and printed pages before reprinting.");
+      else setNotice(error instanceof Error ? error.message : "Could not submit the print job.");
     } finally {
+      printBusy.current = false;
       setCheckingPrinterForOrderId(null);
     }
   };
@@ -402,7 +379,7 @@ export default function DashboardShopPage({
   const readyCount = orders.filter((o) => o.status === "ready").length;
   const completedCount = orders.filter((o) => o.status === "completed").length;
 
-  const activePrinter = usbPrinterName || currentShop?.printerName || "EPSON L380 Series";
+  if (accessError) return <main className="p-10 text-center"><p role="alert">{accessError}</p><Link href="/auth" className="underline">Shop sign in</Link></main>;
 
   if (loadingShop) {
     return (
@@ -422,6 +399,7 @@ export default function DashboardShopPage({
 
   return (
     <div className={`min-h-screen paper-grid bg-[var(--background)] text-[#191919] flex flex-col font-sans relative ${currentShop?.isBlocked ? "overflow-hidden" : ""}`}>
+      {notice && <p role="status" className="mx-4 mt-3 rounded-lg border border-neutral-300 bg-white p-3 text-sm font-semibold">{notice}</p>}
       {/* Blocked / Suspended Overlay */}
       {currentShop?.isBlocked && (
         <div className="fixed inset-0 z-50 bg-neutral-950/70 backdrop-blur-md flex items-center justify-center p-4 animate-in fade-in duration-300">
@@ -514,11 +492,11 @@ export default function DashboardShopPage({
                       setShowPrinterModal(true);
                     }}
                     className="text-[11px] font-bold px-2.5 py-0.5 rounded-full border bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border-emerald-400 flex items-center gap-1.5 transition shadow-[1px_1px_0px_#191919] cursor-pointer"
-                    title="Configured Printer: Click to change or auto-detect via USB"
+                    title="Configure the printer for this workstation"
                   >
                     <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
                     <Printer className="w-3 h-3 text-emerald-700" />
-                    <span>{activePrinter} (Connected)</span>
+                    <span>{activePrinter || "Set up printer"}</span>
                   </button>
                 </h1>
               </div>
@@ -555,7 +533,15 @@ export default function DashboardShopPage({
             >
               <Printer className="w-3.5 h-3.5 text-[#e75325]" />
               <span className="hidden sm:inline">Printer:</span>
-              <span className="font-mono text-[11px] text-emerald-800 font-bold max-w-[130px] truncate">{activePrinter}</span>
+              <span className="font-mono text-[11px] text-emerald-800 font-bold max-w-[130px] truncate">{activePrinter || "Set up printer"}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => { void signOut(auth).catch(() => setNotice("Could not sign out.")); }}
+              disabled={checkingPrinterForOrderId !== null || setupBusy}
+              className="rounded-lg border-2 border-[#191919] bg-white px-3 py-1.5 text-xs font-bold"
+            >
+              Sign out
             </button>
             <button
               onClick={() => setIsEditingRates(!isEditingRates)}
@@ -639,7 +625,7 @@ export default function DashboardShopPage({
           {[
             { key: "all", label: "All Orders", count: orders.length },
             { key: "queued", label: "Queued", count: queuedCount, color: "text-amber-700 bg-amber-50" },
-            { key: "printing", label: "Printing", count: printingCount, color: "text-blue-700 bg-blue-50" },
+            { key: "printing", label: "Sent to printer", count: printingCount, color: "text-blue-700 bg-blue-50" },
             { key: "ready", label: "Ready", count: readyCount, color: "text-emerald-700 bg-emerald-50" },
             { key: "completed", label: "Completed", count: completedCount, color: "text-neutral-500 bg-neutral-100" },
           ].map((tab) => (
@@ -698,7 +684,7 @@ export default function DashboardShopPage({
                             : "bg-neutral-100 text-neutral-600 border-neutral-300"
                         }`}
                       >
-                        {order.status}
+                        {order.status === "printing" ? "Sent to printer" : order.status}
                       </span>
                     </div>
                   </div>
@@ -721,9 +707,9 @@ export default function DashboardShopPage({
                             <div className="flex items-center justify-between gap-1">
                               <span className="font-mono font-bold truncate max-w-[190px]">{fileItem.name}</span>
                               <div className="flex items-center gap-1">
-                                {fileItem.url ? (
+                                {fileItem.path ? (
                                   <a
-                                    href={fileItem.url}
+                                    onClick={() => downloadFile(order.id, fIdx)}
                                     target="_blank"
                                     rel="noreferrer"
                                     className="text-neutral-600 hover:text-black font-bold font-mono shrink-0 flex items-center gap-0.5 bg-white border border-[#191919] px-2 py-0.5 rounded shadow-[1px_1px_0px_#191919]"
@@ -826,9 +812,9 @@ export default function DashboardShopPage({
 
                   {/* Actions Row: Direct CDN Download + Status Button */}
                   <div className="flex items-center gap-2 pt-1">
-                    {order.fileDownloadUrl ? (
+                    {order.filePath ? (
                       <a
-                        href={order.fileDownloadUrl}
+                        onClick={() => downloadFile(order.id, 0)}
                         target="_blank"
                         rel="noreferrer"
                         className="p-2 border-2 border-[#191919] bg-neutral-100 hover:bg-white text-neutral-800 rounded-lg shadow-[2px_2px_0px_#191919] transition"
@@ -846,24 +832,29 @@ export default function DashboardShopPage({
                       {order.status === "queued" && (
                         <button
                           onClick={() => handleStartPrinting(order)}
-                          disabled={checkingPrinterForOrderId === order.id || updatingOrderId === order.id}
+                          disabled={checkingPrinterForOrderId !== null || setupBusy || updatingOrderId === order.id}
                           className="w-full bg-[#191919] hover:bg-neutral-800 text-white px-3 py-2 rounded-lg text-xs font-bold border-2 border-[#191919] shadow-[2px_2px_0px_#191919] transition flex items-center justify-center gap-1.5 hover:translate-x-0.5 hover:translate-y-0.5 disabled:opacity-75 cursor-pointer"
                         >
                           {checkingPrinterForOrderId === order.id || updatingOrderId === order.id ? (
                             <>
-                              <Loader2 className="w-3.5 h-3.5 animate-spin text-[#e75325]" /> Opening Document...
+                              <Loader2 className="w-3.5 h-3.5 animate-spin text-[#e75325]" /> Sending to printer…
                             </>
                           ) : (
                             <>
-                              <Printer className="w-3.5 h-3.5 text-[#e75325]" /> Start Printing
+                              <Printer className="w-3.5 h-3.5 text-[#e75325]" /> Print
                             </>
                           )}
                         </button>
                       )}
 
-                      {order.status === "printing" && (
+                      {(order.status === "printing" || (order.status === "queued" && (order.printAttempt?.state === "unknown" ||
+                        (order.printAttempt?.state === "active" && order.printAttempt.expiresAt <= Date.now())))) && (
                         <button
-                          onClick={() => handleStatusChange(order.id, "ready")}
+                          onClick={() => {
+                            if (order.status === "printing" || window.confirm("Have you checked that all pages printed correctly?")) {
+                              void handleStatusChange(order.id, "ready");
+                            }
+                          }}
                           disabled={updatingOrderId === order.id}
                           className="w-full bg-emerald-600 hover:bg-emerald-700 text-white px-3 py-2 rounded-lg text-xs font-bold border-2 border-[#191919] shadow-[2px_2px_0px_#191919] transition flex items-center justify-center gap-1.5 disabled:opacity-75 cursor-pointer"
                         >
@@ -920,142 +911,31 @@ export default function DashboardShopPage({
         )}
       </main>
 
-      {/* Connected Printer Modal */}
       {showPrinterModal && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white border-3 border-[#191919] rounded-2xl max-w-md w-full p-6 shadow-[8px_8px_0px_#191919] space-y-5 animate-in zoom-in-95">
-            <div className="flex items-center justify-between border-b-2 border-[#191919] pb-3">
-              <div className="flex items-center gap-2">
-                <div className="w-7 h-7 rounded-lg bg-[#e75325] text-white flex items-center justify-center font-bold">
-                  <Printer className="w-4 h-4" />
-                </div>
-                <h3 className="font-black text-sm text-[#191919]">Connected Printer Settings</h3>
-              </div>
-              <button
-                onClick={() => setShowPrinterModal(false)}
-                className="p-1 rounded-lg border border-neutral-300 hover:border-black transition cursor-pointer"
-              >
-                <X className="w-4 h-4" />
+        <div className="fixed inset-0 z-50 grid place-items-center bg-black/60 p-4">
+          <section role="dialog" aria-modal="true" aria-labelledby="printer-setup-title" className="w-full max-w-md space-y-4 rounded-2xl border-2 border-black bg-white p-6 shadow-[6px_6px_0px_#191919]">
+            <div className="flex items-center justify-between">
+              <h2 id="printer-setup-title" className="font-black">Printer setup</h2>
+              <button className="p-2" aria-label="Close printer setup" disabled={setupBusy} onClick={() => setShowPrinterModal(false)}><X size={18} /></button>
+            </div>
+            <p className="text-sm text-neutral-600">Install and start QZ Tray on this PC, then find your installed printers.</p>
+            <div className="flex items-center gap-4">
+              <button className="rounded-lg bg-neutral-900 px-4 py-2 text-sm font-bold text-white disabled:opacity-60" disabled={setupBusy} onClick={loadPrinters}>
+                {setupBusy ? "Working…" : "Find printers"}
               </button>
+              <a href="https://qz.io/download/" target="_blank" rel="noreferrer" className="text-sm font-bold underline">Download QZ Tray</a>
             </div>
-
-            {/* Currently Active Badge */}
-            <div className="bg-emerald-50 border-2 border-emerald-400 rounded-xl p-3 flex items-center justify-between">
-              <div>
-                <span className="text-[10px] font-mono font-bold uppercase text-emerald-700 block">
-                  Current Active Printer
-                </span>
-                <span className="font-mono font-black text-sm text-emerald-950 flex items-center gap-1.5 mt-0.5">
-                  <span className="w-2 h-2 rounded-full bg-emerald-600 animate-pulse" />
-                  {activePrinter}
-                </span>
-              </div>
-              <span className="text-[10px] font-bold font-mono bg-emerald-200 text-emerald-900 px-2 py-0.5 rounded">
-                CONNECTED
-              </span>
+            <label className="block text-sm font-bold" htmlFor="printer-select">Installed printer</label>
+            <select id="printer-select" value={selectedPrinterInput} onChange={(event) => setSelectedPrinterInput(event.target.value)} disabled={!printers.length || setupBusy} className="w-full rounded-lg border border-black bg-white p-2 text-sm">
+              <option value="">Choose a printer</option>
+              {printers.map((name) => <option key={name}>{name}</option>)}
+            </select>
+            {setupMessage && <p role="status" className="rounded-lg bg-neutral-100 p-3 text-sm">{setupMessage}</p>}
+            <div className="flex gap-2">
+              <button disabled={setupBusy || !printers.includes(selectedPrinterInput)} onClick={testPrinter} className="rounded-lg border border-black px-4 py-2 text-sm font-bold disabled:opacity-50">Test print</button>
+              <button disabled={setupBusy || !printers.includes(selectedPrinterInput)} onClick={savePrinter} className="rounded-lg bg-[#a62e10] px-4 py-2 text-sm font-bold text-white disabled:opacity-50">Save printer</button>
             </div>
-
-            {/* WebUSB Auto-Detect */}
-            <div className="space-y-2">
-              <label className="text-xs font-bold font-mono text-neutral-700 block">
-                Option 1: 1-Click USB Auto-Detect
-              </label>
-              <button
-                type="button"
-                disabled={isDetectingUsb}
-                onClick={handleDetectUsbPrinter}
-                className="w-full py-2.5 px-4 bg-white hover:bg-neutral-50 text-[#191919] font-bold text-xs rounded-xl border-2 border-[#191919] shadow-[2px_2px_0px_#191919] transition flex items-center justify-center gap-2 cursor-pointer disabled:opacity-75"
-              >
-                {isDetectingUsb ? (
-                  <>
-                    <Loader2 className="w-4 h-4 animate-spin text-[#e75325]" />
-                    <span>Detecting plugged-in USB printer...</span>
-                  </>
-                ) : (
-                  <>
-                    <Usb className="w-4 h-4 text-[#e75325]" />
-                    <span>Auto-Detect Plugged USB Printer</span>
-                  </>
-                )}
-              </button>
-              <p className="text-[10px] font-mono text-neutral-400">
-                Pops up browser device dialog to instantly link your Canon, Epson, or HP via USB.
-              </p>
-            </div>
-
-            {/* Option 2: Choose from popular models */}
-            <div className="space-y-3 pt-2 border-t border-neutral-200">
-              <label className="text-xs font-bold font-mono text-neutral-700 block">
-                Option 2: Select Your Printer Model
-              </label>
-              <div className="grid grid-cols-2 gap-2">
-                {[
-                  "Canon G2010 series",
-                  "EPSON L380 Series",
-                  "Epson L3110 / L3210",
-                  "Canon G3010 / G3020",
-                  "HP LaserJet M1005 / 1020",
-                  "Brother DCP-T520W",
-                ].map((model) => (
-                  <button
-                    key={model}
-                    type="button"
-                    onClick={() => {
-                      setSelectedPrinterInput(model);
-                      handleSavePrinterName(model);
-                    }}
-                    className={`p-2 rounded-lg border text-left text-[11px] font-mono font-bold transition flex items-center justify-between cursor-pointer ${
-                      activePrinter.toLowerCase().includes(model.toLowerCase().slice(0, 8))
-                        ? "bg-[#191919] text-white border-[#191919] shadow-[2px_2px_0px_#e75325]"
-                        : "bg-neutral-50 text-neutral-700 border-neutral-300 hover:border-black hover:bg-white"
-                    }`}
-                  >
-                    <span className="truncate">{model}</span>
-                    <CheckCircle2 className="w-3 h-3 shrink-0 ml-1 opacity-75" />
-                  </button>
-                ))}
-              </div>
-
-              {/* Custom Input */}
-              <div className="pt-2">
-                <label className="text-[11px] font-bold font-mono text-neutral-600 block mb-1">
-                  Or Type Custom Printer Name:
-                </label>
-                <div className="flex gap-2">
-                  <input
-                    type="text"
-                    value={selectedPrinterInput}
-                    onChange={(e) => setSelectedPrinterInput(e.target.value)}
-                    placeholder="e.g. Epson L380, Canon G2010..."
-                    className="flex-1 bg-[var(--background)] border-2 border-[#191919] rounded-lg px-3 py-1.5 font-mono text-xs font-bold"
-                  />
-                  <button
-                    type="button"
-                    disabled={isSavingPrinter || !selectedPrinterInput.trim()}
-                    onClick={() => handleSavePrinterName(selectedPrinterInput)}
-                    className="px-4 py-1.5 bg-[#e75325] hover:bg-[#d9481c] text-white font-bold text-xs rounded-lg border-2 border-[#191919] shadow-[2px_2px_0px_#191919] transition flex items-center gap-1 cursor-pointer disabled:opacity-75"
-                  >
-                    {isSavingPrinter ? (
-                      <Loader2 className="w-3 h-3 animate-spin" />
-                    ) : (
-                      <Save className="w-3 h-3" />
-                    )}
-                    <span>Save</span>
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            <div className="pt-2 border-t border-neutral-200 flex justify-end">
-              <button
-                type="button"
-                onClick={() => setShowPrinterModal(false)}
-                className="px-4 py-2 bg-neutral-100 hover:bg-neutral-200 text-[#191919] font-bold text-xs rounded-xl border border-neutral-300 transition cursor-pointer"
-              >
-                Done
-              </button>
-            </div>
-          </div>
+          </section>
         </div>
       )}
       </div>

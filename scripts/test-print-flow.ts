@@ -1,0 +1,177 @@
+import { strict as assert } from "node:assert";
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { createContext, runInContext } from "node:vm";
+import { createHash, generateKeyPairSync, verify } from "node:crypto";
+import { initializeApp } from "firebase/app";
+import { connectAuthEmulator, createUserWithEmailAndPassword, getAuth, signInAnonymously } from "firebase/auth";
+import { collection, connectFirestoreEmulator, doc, getDoc, getDocs, getFirestore, query, setDoc, updateDoc, where } from "firebase/firestore";
+import { connectStorageEmulator, getStorage, ref, uploadBytes } from "firebase/storage";
+import { PDFDocument } from "pdf-lib";
+
+const projectId = "demo-paperflow";
+const storageBucket = `${projectId}.appspot.com`;
+const keys = generateKeyPairSync("rsa", { modulusLength: 2048 });
+const pem = keys.privateKey.export({ format: "pem", type: "pkcs8" }).toString();
+Object.assign(process.env, {
+  FIRESTORE_EMULATOR_HOST: "127.0.0.1:8080",
+  FIREBASE_AUTH_EMULATOR_HOST: "127.0.0.1:9099",
+  FIREBASE_STORAGE_EMULATOR_HOST: "127.0.0.1:9199",
+  NEXT_PUBLIC_FIREBASE_PROJECT_ID: projectId,
+  NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET: storageBucket,
+  FIREBASE_SERVICE_ACCOUNT_JSON: JSON.stringify({ project_id: projectId,
+    client_email: `emulator@${projectId}.iam.gserviceaccount.com`, private_key: pem }),
+  QZ_PRIVATE_KEY: pem,
+});
+
+const id = crypto.randomUUID();
+function client(name: string) {
+  const app = initializeApp({ apiKey: "demo", projectId, storageBucket }, `${name}-${id}`);
+  const auth = getAuth(app);
+  const db = getFirestore(app);
+  const storage = getStorage(app);
+  connectAuthEmulator(auth, "http://127.0.0.1:9099", { disableWarnings: true });
+  connectFirestoreEmulator(db, "127.0.0.1", 8080);
+  connectStorageEmulator(storage, "127.0.0.1", 9199);
+  return { auth, db, storage };
+}
+function request(token: string, body: unknown, method = "POST") {
+  return new Request("http://localhost/api", {
+    method, headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}), "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+async function result(response: Response, expected = 200) {
+  const body = await response.json();
+  assert.equal(response.status, expected, JSON.stringify(body));
+  return body;
+}
+
+const { collections, uploadRoot } = await import("../src/lib/collections");
+const { qzDefaults } = await import("../src/lib/print-options");
+const create = await import("../src/app/api/orders/create/route");
+const print = await import("../src/app/api/print/attempt/route");
+const sign = await import("../src/app/api/print/sign/route");
+const ready = await import("../src/app/api/orders/ready/route");
+const cleanup = await import("../src/app/api/orders/cleanup/route");
+const admin = await import("../src/app/api/admin/manage-shop/route");
+const { adminStorage } = await import("../src/lib/firebase-admin");
+
+const ownerClient = client("owner");
+const buyerClient = client("buyer");
+const strangerClient = client("stranger");
+const { user: owner } = await createUserWithEmailAndPassword(ownerClient.auth, `owner-${id}@example.test`, "test-owner-password");
+const { user: buyer } = await signInAnonymously(buyerClient.auth);
+const { user: stranger } = await signInAnonymously(strangerClient.auth);
+const [ownerToken, buyerToken, strangerToken] = await Promise.all([owner.getIdToken(), buyer.getIdToken(), stranger.getIdToken()]);
+const shopId = owner.uid;
+await setDoc(doc(ownerClient.db, collections.shops, shopId), {
+  name: "Test shop", ownerUid: owner.uid, ownerEmail: owner.email,
+  isOpen: true, rateBw: 2, rateColor: 10, duplexDiscount: 0.15,
+});
+await assert.rejects(getDoc(doc(strangerClient.db, collections.shops, shopId)));
+await assert.rejects(setDoc(doc(ownerClient.db, collections.admins, owner.uid), { role: "super_admin" }));
+await result(await admin.POST(request(strangerToken, { shopId, action: "block" })), 403);
+
+const pdf = await PDFDocument.create();
+for (let page = 0; page < 3; page++) pdf.addPage();
+const content = await pdf.save();
+const path = `${uploadRoot}/${shopId}/${buyer.uid}/${id}/sample.pdf`;
+await assert.rejects(uploadBytes(ref(strangerClient.storage, path), content, { contentType: "application/pdf" }));
+await uploadBytes(ref(buyerClient.storage, path), content, { contentType: "application/pdf" });
+const input = {
+  shopId, submissionId: id, color: "bw", sides: "duplex", copies: 2,
+  files: [{ name: "sample.pdf", path, pageRange: "1, 3" }],
+};
+await result(await create.POST(request(strangerToken, input)), 400);
+const { orderId, amount } = await result(await create.POST(request(buyerToken, input)));
+assert.equal(amount, 8);
+assert.equal((await result(await create.POST(request(buyerToken, input)))).orderId, orderId);
+assert.equal((await getDoc(doc(buyerClient.db, collections.orders, orderId))).get("status"), "queued");
+await assert.rejects(getDoc(doc(strangerClient.db, collections.orders, orderId)));
+const queue = await getDocs(query(collection(ownerClient.db, collections.orders), where("shopId", "==", shopId)));
+assert.equal(queue.size, 1);
+await assert.rejects(updateDoc(doc(buyerClient.db, collections.orders, orderId), { copies: 50 }));
+await result(await print.POST(request(strangerToken, { orderId, printer: "Test printer" })), 403);
+
+const printer = "Test printer";
+const job = await result(await print.POST(request(ownerToken, { orderId, printer })));
+assert.equal(job.options.colorType, "grayscale");
+assert.equal(job.options.duplex, "long-edge");
+assert.equal(job.options.copies, 2);
+assert.deepEqual(job.data[0].options, { pageRanges: "1, 3" });
+await result(await print.POST(request(ownerToken, { orderId, printer })), 409);
+const params = { printer: { name: printer }, options: { ...qzDefaults, ...job.options }, data: job.data };
+const payload = JSON.stringify({ call: "print", params, timestamp: Date.now() });
+const badPayload = JSON.stringify({ call: "print", params: { ...params, options: { ...params.options, copies: 100 } }, timestamp: Date.now() });
+await result(await sign.POST(request(ownerToken, { shopId, payload: badPayload, attemptId: job.id })), 403);
+let capturedPrints = 0;
+class QzSocket extends EventTarget {
+  static readonly OPEN = 1;
+  static readonly CONNECTING = 0;
+  static readonly CLOSING = 2;
+  static readonly CLOSED = 3;
+  readyState = QzSocket.CONNECTING;
+  onmessage?: (event: { data: string }) => void;
+  onclose?: (event: Event) => void;
+  constructor() {
+    super();
+    queueMicrotask(() => { this.readyState = QzSocket.OPEN; this.dispatchEvent(new Event("open")); });
+  }
+  send(raw: string) {
+    const message = JSON.parse(raw);
+    if (message.call === "print") {
+      const signedPayload = JSON.stringify({ call: message.call, params: message.params, timestamp: message.timestamp });
+      assert.deepEqual(message.params, params);
+      const digest = createHash("sha256").update(signedPayload).digest("hex");
+      assert.ok(verify("RSA-SHA512", Buffer.from(digest), keys.publicKey, Buffer.from(message.signature, "base64")));
+      capturedPrints++;
+    }
+    const result = message.call === "getVersion" ? "2.3.0" : message.call === "printers.find" ? [printer] : null;
+    queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({ uid: message.uid, result }) }));
+  }
+  close() { this.readyState = QzSocket.CLOSED; queueMicrotask(() => this.onclose?.(new Event("close"))); }
+}
+
+const window = {};
+const sandbox = createContext({
+  window, WebSocket: QzSocket, console, setTimeout, clearTimeout, setInterval, clearInterval,
+  document: { createElement: () => ({ href: "" }) },
+  location: { protocol: "https:" }, strOptions: JSON.stringify(job.options), strData: JSON.stringify(job.data), printer,
+});
+runInContext(readFileSync(createRequire(import.meta.url).resolve("qz-tray"), "utf8"), sandbox);
+const messages = new Map<string, string>();
+const qz = runInContext("window.qz", sandbox);
+qz.security.setCertificatePromise((resolve: (value: string) => void) => resolve("mock test certificate"));
+qz.security.setSignatureAlgorithm("SHA512");
+qz.api.setSha256Type((message: string) => {
+  const digest = createHash("sha256").update(message).digest("hex");
+  messages.set(digest, message);
+  return digest;
+});
+qz.security.setSignaturePromise((digest: string) => (resolve: (value: string) => void, reject: (error: unknown) => void) => {
+  const payload = messages.get(digest)!;
+  messages.delete(digest);
+  sign.POST(request(ownerToken, { shopId, payload, attemptId: job.id })).then(async (response) => {
+    if (!response.ok) throw new Error(await response.text());
+    return response.text();
+  }).then(resolve, reject);
+});
+await qz.websocket.connect({ host: ["localhost"], usingSecure: true, keepAlive: 0 });
+assert.deepEqual(Array.from(await qz.printers.find()), [printer]);
+await runInContext("window.qz.print(window.qz.configs.create(printer, JSON.parse(strOptions)), JSON.parse(strData))", sandbox);
+assert.equal(capturedPrints, 1);
+await qz.websocket.disconnect();
+await result(await sign.POST(request(ownerToken, { shopId, payload, attemptId: job.id })), 403);
+
+const report = { orderId, attemptId: job.id, submitted: 1, acknowledgement: "sent" };
+assert.equal((await result(await print.PATCH(request(ownerToken, report, "PATCH")))).state, "sent");
+assert.equal((await result(await print.PATCH(request(ownerToken, report, "PATCH")))).state, "sent");
+assert.equal((await getDoc(doc(ownerClient.db, collections.orders, orderId))).get("status"), "printing");
+await result(await cleanup.POST(request(ownerToken, { orderId })), 409);
+await result(await ready.POST(request(ownerToken, { orderId })));
+await result(await cleanup.POST(request(ownerToken, { orderId })));
+assert.equal((await getDoc(doc(buyerClient.db, collections.orders, orderId))).get("status"), "completed");
+assert.equal((await adminStorage.bucket().file(path).exists())[0], false);
+console.log("PaperFlow emulator smoke test passed: roles, uploads, order pricing, settings, signed print, readiness and cleanup.");
+process.exit(0);

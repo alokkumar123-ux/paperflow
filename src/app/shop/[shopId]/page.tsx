@@ -2,13 +2,14 @@
 
 export const dynamic = "force-dynamic";
 
-import { useState, useEffect, use } from "react";
+import { useState, useEffect, use, useRef } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
-import { auth, db, storage } from "@/lib/firebase";
+import { auth, storage } from "@/lib/firebase";
 import { signInAnonymously } from "firebase/auth";
-import { doc, onSnapshot, collection, addDoc, serverTimestamp } from "firebase/firestore";
-import { ref, uploadBytesResumable, getDownloadURL } from "firebase/storage";
+import { ref, uploadBytesResumable } from "firebase/storage";
+import { authFetch, authPost } from "@/lib/auth-fetch";
+import { maxFiles, maxFileBytes, uploadRoot } from "@/lib/collections";
 import {
   Upload,
   FileText,
@@ -36,6 +37,7 @@ interface ShopData {
   duplexDiscount: number;
   isOpen: boolean;
   isBlocked?: boolean;
+  officeConversion?: boolean;
 }
 
 interface UploadedFileItem {
@@ -60,7 +62,7 @@ export default function ShopCustomerPage({
 
   const [shop, setShop] = useState<ShopData | null>(null);
   const [loadingShop, setLoadingShop] = useState(true);
-  const [customerUid, setCustomerUid] = useState<string>("");
+  const [fileError, setFileError] = useState("");
 
   // Multi-file state
   const [fileList, setFileList] = useState<UploadedFileItem[]>([]);
@@ -75,110 +77,65 @@ export default function ShopCustomerPage({
 
   // Upload & submission progress
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const submitting = useRef(false);
+  const pendingUpload = useRef<{ key: string; id: string; files: { name: string; path: string; pageRange: string }[] } | null>(null);
   const [uploadProgress, setUploadProgress] = useState(0);
   const [uploadedBytes, setUploadedBytes] = useState(0);
   const [uploadStatus, setUploadStatus] = useState<string>("");
 
-  // 1. Silent Anonymous Auth
   useEffect(() => {
-    signInAnonymously(auth)
-      .then((cred) => {
-        setCustomerUid(cred.user.uid);
-      })
-      .catch((err) => {
-        console.warn("Anonymous auth failed, will proceed as guest:", err);
-      });
-  }, []);
-
-  // 2. Fetch Shop Details in Real-time
-  useEffect(() => {
-    if (!shopId) return;
-    const unsub = onSnapshot(
-      doc(db, "shops", shopId),
-      (snap) => {
-        if (snap.exists()) {
-          const data = snap.data();
-          setShop({
-            id: snap.id,
-            name: data.name || "Campus Print Hub",
-            rateBw: data.rateBw ?? data.rate_bw ?? 2.0,
-            rateColor: data.rateColor ?? data.rate_color ?? 10.0,
-            duplexDiscount: data.duplexDiscount ?? data.duplex_discount ?? 0.1,
-            isOpen: data.isOpen ?? data.is_open ?? true,
-            isBlocked: data.isBlocked ?? data.is_blocked ?? false,
-          });
-        } else {
-          setShop({
-            id: shopId,
-            name: "Campus Print Hub",
-            rateBw: 2.0,
-            rateColor: 10.0,
-            duplexDiscount: 0.15,
-            isOpen: true,
-            isBlocked: false,
-          });
-        }
-        setLoadingShop(false);
-      },
-      () => {
-        setShop({
-          id: shopId,
-          name: "Campus Print Hub",
-          rateBw: 2.0,
-          rateColor: 10.0,
-          duplexDiscount: 0.15,
-          isOpen: true,
-          isBlocked: false,
-        });
-        setLoadingShop(false);
-      }
-    );
-
-    return () => unsub();
+    const controller = new AbortController();
+    fetch(`/api/shops/${encodeURIComponent(shopId)}`, { signal: controller.signal, cache: "no-store" })
+      .then(async (response) => setShop(response.ok ? await response.json() : null))
+      .catch(() => {})
+      .finally(() => { if (!controller.signal.aborted) setLoadingShop(false); });
+    return () => controller.abort();
   }, [shopId]);
 
-  // Fast page count detection for each file
-  const countFilePages = async (f: File): Promise<number> => {
-    if (f.type === "application/pdf" || f.name.toLowerCase().endsWith(".pdf")) {
-      try {
-        const slice = await f.slice(0, Math.min(f.size, 1024 * 1024 * 5)).arrayBuffer();
-        const text = new TextDecoder("latin1").decode(new Uint8Array(slice));
-        const matches = text.match(/\/Type\s*\/Page\b/g);
-        if (matches && matches.length > 0) {
-          return matches.length;
-        }
-      } catch (e) {
-        console.warn("PDF count fallback", e);
-      }
-      return Math.max(1, Math.min(100, Math.round(f.size / (80 * 1024))));
+  async function customer() {
+    await auth.authStateReady();
+    return auth.currentUser || (await signInAnonymously(auth)).user;
+  }
+
+  async function prepareFile(file: File) {
+    if (/\.(docx?|xlsx?|pptx?)$/i.test(file.name)) {
+      if (!shop?.officeConversion) throw new Error("Export Office documents to PDF before uploading.");
+      if (file.size > 4_000_000) throw new Error("Export Office documents over 4 MB to PDF before uploading.");
+      await customer();
+      const form = new FormData();
+      form.append("file", file);
+      const response = await authFetch("/api/orders/convert", { method: "POST", body: form });
+      file = new File([await response.blob()], file.name.replace(/\.[^.]+$/, ".pdf"), { type: "application/pdf" });
     }
-    // Images & other docs default to 1 page each
-    return 1;
-  };
+    const type = /\.pdf$/i.test(file.name) ? "application/pdf" : /\.png$/i.test(file.name)
+      ? "image/png" : /\.jpe?g$/i.test(file.name) ? "image/jpeg" : "";
+    if (!type || !file.size || file.size > maxFileBytes) throw new Error("Choose a PDF, PNG, or JPEG up to 20 MB.");
+    file = new File([file], file.name, { type });
+    if (type !== "application/pdf") return { file, pages: 1 };
+    const { PDFDocument } = await import("pdf-lib");
+    const pages = (await PDFDocument.load(await file.arrayBuffer(), { updateMetadata: false })).getPageCount();
+    if (pages < 1 || pages > 1000) throw new Error("Use an unencrypted PDF with 1–1,000 pages.");
+    return { file, pages };
+  }
 
   // Handle adding one or multiple files
   const handleFilesAdded = async (filesToAdd: FileList | null) => {
     if (!filesToAdd || filesToAdd.length === 0) return;
     setIsDetectingFiles(true);
     try {
+      setFileError("");
+      if (fileList.length + filesToAdd.length > maxFiles) throw new Error("Choose at most 10 files per order.");
       const newItems: UploadedFileItem[] = [];
-
-      for (let i = 0; i < filesToAdd.length; i++) {
-        const f = filesToAdd[i];
-        const pages = await countFilePages(f);
+      for (const source of Array.from(filesToAdd)) {
+        const { file, pages } = await prepareFile(source);
         newItems.push({
-          id: `${Date.now()}_${i}_${Math.random().toString(36).substring(2, 6)}`,
-          file: f,
-          name: f.name,
-          size: f.size,
-          totalPages: pages,
-          pageCount: pages,
-          pageRange: `1-${pages}`,
-          type: f.type,
+          id: crypto.randomUUID(), file, name: file.name, size: file.size,
+          totalPages: pages, pageCount: pages, pageRange: pages > 1 ? `1-${pages}` : "1", type: file.type,
         });
       }
-
       setFileList((prev) => [...prev, ...newItems]);
+    } catch (error) {
+      setFileError(error instanceof Error ? error.message : "Could not read this document.");
     } finally {
       setIsDetectingFiles(false);
     }
@@ -218,7 +175,7 @@ export default function ShopCustomerPage({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!shop) return;
+    if (!shop || submitting.current) return;
     if (shop.isBlocked) {
       alert("This print shop is currently suspended by the administrator.");
       return;
@@ -228,168 +185,52 @@ export default function ShopCustomerPage({
       return;
     }
 
+    submitting.current = true;
     setIsSubmitting(true);
     setUploadStatus(`Preparing to upload ${fileList.length} files (${formatFileSize(totalBytes)})...`);
     setUploadProgress(5);
     setUploadedBytes(0);
 
     try {
-      const uploadedResults: Array<{
-        name: string;
-        url: string;
-        path: string;
-        size: number;
-        pageCount: number;
-        pageRange: string;
-        totalPages: number;
-      }> = [];
-      const timestamp = Date.now().toString();
+      if (totalBytes > 50 * 1024 * 1024) throw new Error("Keep each order under 50 MB.");
+      const user = await customer();
+      const key = JSON.stringify([shop.id, user.uid, colorMode, sides, copies, notes,
+        fileList.map(({ id, pageRange }) => [id, pageRange])]);
+      if (pendingUpload.current?.key !== key) {
+        pendingUpload.current = { key, id: crypto.randomUUID(), files: [] };
+      }
+      const { id: submissionId, files: uploadedResults } = pendingUpload.current;
+      let completedBytes = fileList.slice(0, uploadedResults.length).reduce((sum, item) => sum + item.size, 0);
 
-      // Upload each file with aggregate progress tracking
-      for (let i = 0; i < fileList.length; i++) {
-        const item = fileList[i];
-        const storagePath = `orders/${shop.id}/${timestamp}_${i}_${item.name.replace(/[^a-zA-Z0-9._-]/g, "_")}`;
-        const storageRef = ref(storage, storagePath);
-        const prevCompletedBytes = fileList.slice(0, i).reduce((sum, f) => sum + f.size, 0);
-
-        setUploadStatus(`Uploading (${i + 1}/${fileList.length}): ${item.name}`);
-
-        const uploadTask = uploadBytesResumable(storageRef, item.file);
-
-        await new Promise<void>((resolve) => {
-          uploadTask.on(
-            "state_changed",
-            (snapshot) => {
-              const currentTransferred = prevCompletedBytes + snapshot.bytesTransferred;
-              setUploadedBytes(currentTransferred);
-              const overallPercent = totalBytes > 0
-                ? Math.min(88, Math.round((currentTransferred / totalBytes) * 88))
-                : 50;
-              setUploadProgress(Math.max(5, overallPercent));
-            },
-            (err) => {
-              console.warn("Storage upload warn:", err);
-              resolve();
-            },
-            () => resolve()
-          );
+      for (let index = uploadedResults.length; index < fileList.length; index++) {
+        const item = fileList[index];
+        const name = item.name.replace(/[^a-zA-Z0-9._-]/g, "_").slice(-120);
+        const path = `${uploadRoot}/${shop.id}/${user.uid}/${submissionId}/${index}_${crypto.randomUUID()}_${name}`;
+        setUploadStatus(`Uploading ${index + 1} of ${fileList.length} · ${item.name}`);
+        const task = uploadBytesResumable(ref(storage, path), item.file);
+        await new Promise<void>((resolve, reject) => {
+          task.on("state_changed", (snapshot) => {
+            const uploaded = completedBytes + snapshot.bytesTransferred;
+            setUploadedBytes(uploaded);
+            setUploadProgress(Math.min(90, Math.max(5, Math.round(uploaded / totalBytes * 90))));
+          }, reject, resolve);
         });
-
-        let downloadUrl = "";
-        try {
-          downloadUrl = await getDownloadURL(storageRef);
-        } catch (e) {
-          console.warn("URL retrieval fallback:", e);
-        }
-
-        uploadedResults.push({
-          name: item.name,
-          url: downloadUrl,
-          path: storagePath,
-          size: item.size,
-          pageCount: item.pageCount,
-          pageRange: item.pageRange,
-          totalPages: item.totalPages,
-        });
+        completedBytes += item.size;
+        uploadedResults.push({ name: item.name, path, pageRange: item.pageRange });
       }
 
-      setUploadedBytes(totalBytes);
-      setUploadProgress(92);
-      setUploadStatus("Files saved to cloud! Generating print ticket...");
-
-      // 1. Try server-side order creation via API
-      let finalOrderId = "";
-      try {
-        const res = await fetch("/api/orders/create", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            shopId: shop.id,
-            customerUid: customerUid || "anonymous",
-            files: uploadedResults,
-            fileName: uploadedResults[0]?.name || "Document",
-            filePath: uploadedResults[0]?.path || "",
-            fileSize: totalBytes,
-            fileDownloadUrl: uploadedResults[0]?.url || "",
-            pageCount: totalPages,
-            color: colorMode,
-            sides: sides,
-            copies: copies,
-            notes: notes.trim(),
-          }),
-        });
-
-        if (res.ok) {
-          const rawText = await res.text();
-          if (rawText) {
-            try {
-              const data = JSON.parse(rawText);
-              if (data?.orderId) {
-                finalOrderId = data.orderId;
-              }
-            } catch (jsonErr) {
-              console.warn("API response was not valid JSON, using client fallback:", rawText);
-            }
-          }
-        }
-      } catch (apiErr) {
-        console.warn("API route failed, falling back to direct Firestore:", apiErr);
-      }
-
-      // 2. Client-side Firestore fallback if API did not return an orderId
-      if (!finalOrderId) {
-        console.info("Creating order via direct Firestore client-side fallback...");
-        const ticketNum = Math.floor(1000 + Math.random() * 9000);
-        const priceDetails = calculatePrice(
-          currentRateBw,
-          currentRateColor,
-          currentDiscount,
-          colorMode,
-          sides,
-          totalPages,
-          copies
-        );
-
-        const primaryFileName = uploadedResults[0]?.name || "Document";
-        const displayName = uploadedResults.length > 1
-          ? `${primaryFileName} (+${uploadedResults.length - 1} more)`
-          : primaryFileName;
-
-        const orderData = {
-          shopId: shop.id,
-          ticketNumber: `TX-${ticketNum}`,
-          ticketNum: ticketNum,
-          customerUid: customerUid || "anonymous",
-          customerName: `Ticket #${ticketNum}`,
-          files: uploadedResults,
-          fileName: displayName,
-          filePath: uploadedResults[0]?.path || "",
-          fileSize: totalBytes,
-          fileDownloadUrl: uploadedResults[0]?.url || "",
-          pageCount: totalPages,
-          color: colorMode,
-          sides: sides,
-          copies: copies,
-          notes: notes.trim(),
-          subtotal: priceDetails.subtotal,
-          discountTotal: priceDetails.discountTotal,
-          amount: priceDetails.total,
-          paymentStatus: "unpaid",
-          status: "queued",
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        };
-
-        const newDocRef = await addDoc(collection(db, "orders"), orderData);
-        finalOrderId = newDocRef.id;
-      }
-
+      setUploadStatus("Creating your print ticket…");
+      const response = await authPost("/api/orders/create", {
+        shopId: shop.id, submissionId, files: uploadedResults, color: colorMode, sides, copies, notes,
+      });
+      const { orderId: finalOrderId } = await response.json();
       setUploadProgress(100);
       setUploadStatus("Ticket generated! Redirecting...");
       router.push(`/ticket/${finalOrderId}`);
     } catch (err: any) {
       console.error("Order submission error:", err);
       alert(err.message || "Failed to submit print job. Please try again.");
+      submitting.current = false;
       setIsSubmitting(false);
     }
   };
@@ -409,6 +250,8 @@ export default function ShopCustomerPage({
       </div>
     );
   }
+
+  if (!shop) return <main className="p-10 text-center"><h1 className="text-xl font-black">Print shop unavailable</h1><p>Check the shop’s QR code and try again.</p></main>;
 
   return (
     <div className="min-h-screen paper-grid bg-[var(--background)] text-[#191919] flex flex-col font-sans">
@@ -524,7 +367,7 @@ export default function ShopCustomerPage({
                       Tap to upload files (multiple allowed)
                     </span>
                     <span className="text-[11px] text-neutral-400 font-mono">
-                      Select PDFs, Images (JPG, PNG), or Word docs
+                      {shop?.officeConversion ? "Select PDFs, JPGs, PNGs, or Office documents" : "Select PDFs, JPGs, or PNGs"}
                     </span>
                   </div>
                 </>
@@ -532,14 +375,15 @@ export default function ShopCustomerPage({
               <input
                 type="file"
                 multiple
-                accept=".pdf,.doc,.docx,.png,.jpg,.jpeg,.webp"
+                accept={shop?.officeConversion ? ".pdf,.png,.jpg,.jpeg,.doc,.docx,.xls,.xlsx,.ppt,.pptx" : ".pdf,.png,.jpg,.jpeg"}
                 className="hidden"
                 disabled={isDetectingFiles || isSubmitting}
                 onChange={(e) => handleFilesAdded(e.target.files)}
               />
             </label>
 
-            {/* Uploaded Files List */}
+            {fileError && <p role="alert" className="text-sm text-rose-700">{fileError}</p>}
+          {/* Uploaded Files List */}
             {fileList.length > 0 && (
               <div className="space-y-2 pt-1">
                 <div className="flex items-center justify-between text-xs font-mono font-bold text-neutral-600 px-1">
@@ -652,7 +496,7 @@ export default function ShopCustomerPage({
                   <input
                     type="file"
                     multiple
-                    accept=".pdf,.doc,.docx,.png,.jpg,.jpeg,.webp"
+                    accept={shop?.officeConversion ? ".pdf,.png,.jpg,.jpeg,.doc,.docx,.xls,.xlsx,.ppt,.pptx" : ".pdf,.png,.jpg,.jpeg"}
                     className="hidden"
                     disabled={isDetectingFiles || isSubmitting}
                     onChange={(e) => handleFilesAdded(e.target.files)}

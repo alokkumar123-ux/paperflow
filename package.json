@@ -5,15 +5,18 @@
   "scripts": {
     "dev": "next dev",
     "build": "next build",
-    "start": "next start"
+    "start": "next start",
+    "test:print": "bun scripts/test-print-flow.ts"
   },
   "dependencies": {
     "firebase": "^13.3.0",
     "firebase-admin": "^14.5.1",
     "lucide-react": "^1.73.0",
     "next": "16.4.6",
+    "pdf-lib": "^1.17.1",
     "pdfjs-dist": "^6.5.438",
     "qrcode.react": "^4.2.0",
+    "qz-tray": "2.3.0",
     "react": "19.3.0",
     "react-dom": "19.3.0"
   },
@@ -33,5 +36,9 @@
   "trustedDependencies": [
     "sharp",
     "unrs-resolver"
-  ]
+  ],
+  "overrides": {
+    "@grpc/grpc-js": "^1.14.7",
+    "websocket-driver": "^0.8.3"
+  }
 }

@@ -1,48 +1,25 @@
-import { NextResponse } from "next/server";
+import { FieldValue } from "firebase-admin/firestore";
 import { adminDb } from "@/lib/firebase-admin";
+import { collections } from "@/lib/collections";
+import { apiError, documentId, RequestError, requireAdmin } from "@/lib/server-access";
 
 export async function POST(request: Request) {
   try {
-    const body = await request.json();
-    const { shopId, action } = body;
-
-    if (!shopId) {
-      return NextResponse.json({ error: "shopId is required" }, { status: 400 });
-    }
-
-    const shopRef = adminDb.collection("shops").doc(shopId);
-    const shopDoc = await shopRef.get();
-
-    if (!shopDoc.exists) {
-      return NextResponse.json({ error: "Shop not found" }, { status: 404 });
-    }
-
-    if (action === "block") {
-      await shopRef.update({
-        isBlocked: true,
-        is_blocked: true,
-        updatedAt: new Date(),
-      });
-      return NextResponse.json({ success: true, message: "Shop blocked successfully", isBlocked: true });
-    }
-
-    if (action === "unblock") {
-      await shopRef.update({
-        isBlocked: false,
-        is_blocked: false,
-        updatedAt: new Date(),
-      });
-      return NextResponse.json({ success: true, message: "Shop unblocked successfully", isBlocked: false });
-    }
-
-    if (action === "delete") {
-      await shopRef.delete();
-      return NextResponse.json({ success: true, message: "Shop deleted successfully" });
-    }
-
-    return NextResponse.json({ error: `Unknown action: ${action}` }, { status: 400 });
-  } catch (error: any) {
-    console.error("Admin manage shop error:", error);
-    return NextResponse.json({ error: error.message || "Failed to update shop" }, { status: 500 });
-  }
+    await requireAdmin(request);
+    const { shopId, action } = await request.json();
+    const id = documentId(shopId);
+    const ref = adminDb.collection(collections.shops).doc(id);
+    await adminDb.runTransaction(async (tx) => {
+      if (!(await tx.get(ref)).exists) throw new RequestError(404, "Shop not found.");
+      if (action === "delete") {
+        const orders = await tx.get(adminDb.collection(collections.orders).where("shopId", "==", id).limit(1));
+        if (!orders.empty) throw new RequestError(409, "This shop has order history. Suspend it to retain its records.");
+        tx.delete(ref);
+      } else if (action === "block" || action === "unblock") {
+        const blocked = action === "block";
+        tx.update(ref, { isBlocked: blocked, is_blocked: blocked, updatedAt: FieldValue.serverTimestamp() });
+      } else throw new RequestError(400, "Unknown shop action.");
+    });
+    return Response.json({ success: true });
+  } catch (error) { return apiError(error); }
 }
