@@ -1,7 +1,7 @@
 declare module "qz-tray" {
   type PrintEvent = { printerName: string; eventType: string; statusText: string; message?: string };
   const qz: {
-    api: { getVersion(): Promise<string>; setSha256Type(hash: (payload: string) => Promise<string>): void };
+    api: { getVersion(): Promise<string>; setSha256Type(hash: (payload: string) => string | Promise<string>): void };
     security: {
       setCertificatePromise(handler: (resolve: (value: string) => void, reject: (error: unknown) => void) => void, options: { rejectOnFailure: boolean }): void;
       setSignatureAlgorithm(algorithm: string): void;

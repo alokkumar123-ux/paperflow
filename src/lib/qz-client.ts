@@ -1,3 +1,4 @@
+import { sha256 } from "js-sha256";
 import { authPost } from "@/lib/auth-fetch";
 import { testOptions, testPage, type PrintDocument, type PrintOptions } from "@/lib/print-options";
 
@@ -25,9 +26,8 @@ export async function connectPrinter(shopId: string) {
     const certificate = await (await authPost("/api/print/config", { shopId })).text();
     qz.security.setCertificatePromise((resolve) => resolve(certificate), { rejectOnFailure: true });
     qz.security.setSignatureAlgorithm("SHA512");
-    qz.api.setSha256Type(async (payload) => {
-      const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(payload));
-      const digest = Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, "0")).join("");
+    qz.api.setSha256Type((payload) => {
+      const digest = sha256(payload);
       const pending = payloads.get(digest) || [];
       pending.push(payload);
       payloads.set(digest, pending);

@@ -12,9 +12,20 @@ export async function POST(request: Request) {
     await requireShop(user, shopId);
     if (typeof payload !== "string" || payload.length > 12_000) throw new RequestError(400, "Invalid print signature request.");
     const message = JSON.parse(payload);
+    if (!message || typeof message !== "object" || Array.isArray(message)) {
+      throw new RequestError(400, "Invalid QZ Tray signing message.");
+    }
     const { call, params, timestamp } = message;
-    if (Object.keys(message).length !== 3 || !Number.isSafeInteger(timestamp) || Math.abs(Date.now() - timestamp) > 60_000) {
-      throw new RequestError(400, "Check the shop PC clock, then reconnect QZ Tray.");
+    if (Object.keys(message).length !== 3 || typeof call !== "string" ||
+        !params || typeof params !== "object" || Array.isArray(params) || !Number.isSafeInteger(timestamp)) {
+      throw new RequestError(400, "Invalid QZ Tray signing message.");
+    }
+    // Match QZ Tray 2.3's timestamp window. Print attempts have their own server-side expiry.
+    const clockOffset = timestamp - Date.now();
+    if (Math.abs(clockOffset) > 15 * 60_000) {
+      const minutes = Math.round(Math.abs(clockOffset) / 60_000);
+      const direction = clockOffset > 0 ? "ahead of" : "behind";
+      throw new RequestError(400, `The printer PC clock is about ${minutes} minutes ${direction} the PaperFlow server. Sync Windows time, then try again.`);
     }
     const key = process.env.QZ_PRIVATE_KEY?.replace(/\\n/g, "\n");
     if (!key) throw new RequestError(503, "PaperFlow silent printing has not been configured.");

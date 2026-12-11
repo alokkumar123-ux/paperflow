@@ -105,6 +105,13 @@ const params = { printer: { name: printer }, options: { ...qzDefaults, ...job.op
 const payload = JSON.stringify({ call: "print", params, timestamp: Date.now() });
 const badPayload = JSON.stringify({ call: "print", params: { ...params, options: { ...params.options, copies: 100 } }, timestamp: Date.now() });
 await result(await sign.POST(request(ownerToken, { shopId, payload: badPayload, attemptId: job.id })), 403);
+const findPayload = (timestamp: number) => JSON.stringify({ call: "printers.find", params: {}, timestamp });
+const discovery = await sign.POST(request(ownerToken, { shopId, payload: findPayload(Date.now() - 2 * 60_000) }));
+assert.equal(discovery.status, 200);
+const stale = await result(await sign.POST(request(ownerToken, { shopId, payload: findPayload(Date.now() - 16 * 60_000) })), 400);
+assert.match(stale.error, /16 minutes behind/);
+const malformed = await result(await sign.POST(request(ownerToken, { shopId, payload: '{"call":"printers.find","params":{}}' })), 400);
+assert.equal(malformed.error, "Invalid QZ Tray signing message.");
 let capturedPrints = 0;
 class QzSocket extends EventTarget {
   static readonly OPEN = 1;
