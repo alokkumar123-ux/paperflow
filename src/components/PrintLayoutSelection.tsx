@@ -2,6 +2,7 @@
 "use client";
 
 import { useRef, type CSSProperties, type KeyboardEvent, type PointerEvent, type ReactNode, type RefObject } from "react";
+import { RotateCw } from "lucide-react";
 import { minPageRectSize, type PageRect } from "@/lib/print-layout";
 
 const handles = [
@@ -37,15 +38,38 @@ function adjust(rect: PageRect, handle: Handle, dx: number, dy: number): PageRec
   };
 }
 
-export default function PrintLayoutSelection({ area, rect, label, shade, onChange, children }: {
+export default function PrintLayoutSelection({ area, rect, label, shade, onChange, onRotate, children }: {
   area: RefObject<HTMLDivElement | null>;
   rect: PageRect;
   label: string;
   shade?: boolean;
   onChange: (rect: PageRect) => void;
+  onRotate?: (degrees: number) => void;
   children?: ReactNode;
 }) {
   const drag = useRef<{ id: number; rect: PageRect; handle: Handle; x: number; y: number; width: number; height: number } | null>(null);
+
+  const rotationDrag = useRef<{ id: number; x: number; y: number; start: number; apply: (degrees: number) => void } | null>(null);
+
+  function beginRotation(event: PointerEvent<HTMLButtonElement>) {
+    const bounds = area.current?.getBoundingClientRect();
+    if (event.button !== 0 || !onRotate || !bounds || rotationDrag.current) return;
+    const x = bounds.left + (rect.x + rect.width / 2) * bounds.width;
+    const y = bounds.top + (rect.y + rect.height / 2) * bounds.height;
+    const start = Math.atan2(event.clientY - y, event.clientX - x);
+    event.currentTarget.setPointerCapture(event.pointerId);
+    rotationDrag.current = { id: event.pointerId, x, y, start, apply: onRotate };
+  }
+
+  function rotate(event: PointerEvent<HTMLButtonElement>) {
+    const active = rotationDrag.current;
+    if (active?.id !== event.pointerId) return;
+    const x = event.clientX - active.x, y = event.clientY - active.y;
+    if (Math.hypot(x, y) < 8) return;
+    const degrees = (Math.atan2(y, x) - active.start) * 180 / Math.PI;
+    const step = event.shiftKey ? 15 : 1;
+    active.apply(Math.round(degrees / step) * step);
+  }
 
   function begin(event: PointerEvent<HTMLButtonElement>, handle: Handle) {
     if (event.button !== 0 || drag.current) return;
@@ -89,6 +113,22 @@ export default function PrintLayoutSelection({ area, rect, label, shade, onChang
       {children}
       <button type="button" aria-label={"Move " + label} className="absolute inset-0 touch-none cursor-move focus-visible:outline-2 focus-visible:outline-sky-700"
         {...handlers("move")} />
+      {onRotate && (
+        <button type="button" aria-label="Drag to rotate page" title="Drag to rotate · Shift for 15° steps"
+          className="absolute -top-3 left-[70%] z-20 grid size-7 -translate-x-1/2 -translate-y-1/2 touch-none cursor-grab place-items-center rounded-full border border-sky-600 bg-white text-sky-700 shadow-sm active:cursor-grabbing"
+          onPointerDown={beginRotation} onPointerMove={rotate}
+          onLostPointerCapture={(event) => {
+            if (rotationDrag.current?.id === event.pointerId) rotationDrag.current = null;
+          }}
+          onKeyDown={(event) => {
+            const direction = event.key === "ArrowLeft" ? -1 : event.key === "ArrowRight" ? 1 : 0;
+            if (!direction) return;
+            event.preventDefault();
+            onRotate(direction * (event.shiftKey ? 15 : 1));
+          }}>
+          <RotateCw size={15} aria-hidden />
+        </button>
+      )}
       {handles.map(([handle, position, name]) => (
         <button key={handle} type="button" aria-label={"Resize " + label + " from " + name} {...handlers(handle)}
           className={"absolute z-10 flex h-6 w-6 -translate-x-1/2 -translate-y-1/2 touch-none items-center justify-center focus-visible:outline-2 focus-visible:outline-sky-700 " + position}>

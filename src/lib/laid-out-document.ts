@@ -1,8 +1,8 @@
 import { Readable } from "node:stream";
-import { PDFDocument, clip, degrees, endPath, popGraphicsState, pushGraphicsState, rectangle, type PDFPage } from "pdf-lib";
+import { PDFDocument, clip, concatTransformationMatrix, degrees, endPath, popGraphicsState, pushGraphicsState, rectangle, type PDFPage } from "pdf-lib";
 import { maxFileBytes } from "@/lib/collections";
 import { orderFiles, shopObject } from "@/lib/order-files";
-import { centredFrame, fullPage, margin, paperGeometry, type PageRect, type PrintLayout } from "@/lib/print-layout";
+import { centredFrame, fullPage, margin, paperGeometry, rotatedPage, type PageEdit, type PageRect, type PrintLayout } from "@/lib/print-layout";
 import { RequestError } from "@/lib/server-access";
 import { getSelectedPageNumbers } from "@/lib/utils";
 
@@ -16,6 +16,19 @@ function placedOnSheet(sourceWidth: number, sourceHeight: number, sheet: PDFPage
     x: margin + frame.x * width, y: margin + (1 - frame.y - frame.height) * height,
     width: frame.width * width, height: frame.height * height,
   };
+}
+
+function placePage(sheet: PDFPage, width: number, height: number, layout: PrintLayout, edit?: PageEdit) {
+  if (!edit?.rotation) return placedOnSheet(width, height, sheet, layout, edit?.frame);
+  const bounds = rotatedPage(width, height, edit.rotation);
+  const placement = placedOnSheet(bounds.width, bounds.height, sheet, layout, edit.frame);
+  const scaleX = placement.width / bounds.width, scaleY = placement.height / bounds.height;
+  // PDF coordinates run upward. Reverse the sine terms to match the browser's clockwise rotation.
+  sheet.pushOperators(pushGraphicsState(), concatTransformationMatrix(
+    scaleX * bounds.cos, -scaleY * bounds.sin, scaleX * bounds.sin, scaleY * bounds.cos,
+    placement.x + placement.width / 2, placement.y + placement.height / 2,
+  ));
+  return { x: -width / 2, y: -height / 2, width, height };
 }
 
 function cropBox(box: Box, region: PageRect, rotation: number) {
@@ -122,8 +135,8 @@ export async function renderPrintLayout(
       const edit = edits?.[number];
       const embedded = await output.embedPage(page, cropBox(box, edit?.crop ?? baseCrop, rotation));
       const sideways = rotation === 90 || rotation === 270;
-      const placement = placedOnSheet(sideways ? embedded.height : embedded.width,
-        sideways ? embedded.width : embedded.height, sheet, layout, edit?.frame);
+      const placement = placePage(sheet, sideways ? embedded.height : embedded.width,
+        sideways ? embedded.width : embedded.height, layout, edit);
       sheet.drawPage(embedded, {
         x: placement.x + (rotation === 180 || rotation === 270 ? placement.width : 0),
         y: placement.y + (rotation === 90 || rotation === 180 ? placement.height : 0),
@@ -131,6 +144,7 @@ export async function renderPrintLayout(
         height: sideways ? placement.width : placement.height,
         rotate: degrees(-rotation),
       });
+      if (edit?.rotation) sheet.pushOperators(popGraphicsState());
     }
   } else {
     if (edits?.[1]?.removed) throw new RequestError(422, "This file has no pages left to print.");
@@ -146,12 +160,13 @@ export async function renderPrintLayout(
     const edit = edits?.[1];
     const crop = cropBox({ x: 0, y: 0, width: image.width, height: image.height }, edit?.crop ?? baseCrop, 0);
     const sourceWidth = crop.right - crop.left, sourceHeight = crop.top - crop.bottom;
-    const placed = placedOnSheet(sourceWidth * pointsPerPixel, sourceHeight * pointsPerPixel, sheet, layout, edit?.frame);
+    const placed = placePage(sheet, sourceWidth * pointsPerPixel, sourceHeight * pointsPerPixel, layout, edit);
     const scaleX = placed.width / sourceWidth, scaleY = placed.height / sourceHeight;
     sheet.pushOperators(pushGraphicsState(), rectangle(placed.x, placed.y, placed.width, placed.height), clip(), endPath());
     sheet.drawImage(image, { x: placed.x - crop.left * scaleX, y: placed.y - crop.bottom * scaleY,
       width: image.width * scaleX, height: image.height * scaleY });
     sheet.pushOperators(popGraphicsState());
+    if (edit?.rotation) sheet.pushOperators(popGraphicsState());
   }
 
   return output.save();

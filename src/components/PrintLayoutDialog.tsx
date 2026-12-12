@@ -2,11 +2,11 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { ChevronLeft, ChevronRight, Loader2, Printer, Trash2, Undo2, X } from "lucide-react";
+import { ChevronLeft, ChevronRight, Loader2, Printer, RotateCcw, RotateCw, Trash2, Undo2, X } from "lucide-react";
 import type { PDFDocumentLoadingTask, PDFDocumentProxy, RenderTask } from "pdfjs-dist";
 import PrintLayoutSelection from "@/components/PrintLayoutSelection";
 import { authFetch } from "@/lib/auth-fetch";
-import { centredFrame, fullPage, initialPrintLayout, margin, paperGeometry, paperSizes, type PageEdit, type PrintLayout } from "@/lib/print-layout";
+import { centreRotatedFrame, centredFrame, fullPage, initialPrintLayout, margin, paperGeometry, paperSizes, rotatedPage, type PageEdit, type PrintLayout } from "@/lib/print-layout";
 import type { PrintOptions } from "@/lib/print-options";
 import { getSelectedPageNumbers } from "@/lib/utils";
 
@@ -143,8 +143,22 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
     Object.values(layout.edits?.[fileIndex] ?? {}).filter((edit) => edit.removed).length < pageCounts[fileIndex],
   );
   const crop = pageEdit?.crop ?? fullPage;
-  const frame = display && (pageEdit?.frame ?? centredFrame(display.width * crop.width, display.height * crop.height, layout));
+  const rotation = pageEdit?.rotation ?? 0;
+  const cropWidth = (display?.width ?? 0) * crop.width;
+  const cropHeight = (display?.height ?? 0) * crop.height;
+  const bounds = rotatedPage(cropWidth, cropHeight, rotation);
+  const frame = display && (pageEdit?.frame ?? centredFrame(bounds.width, bounds.height, layout));
   const paper = paperGeometry(layout);
+  let pageTransform: string | undefined;
+  if (frame && rotation) {
+    // The selection stays aligned to the sheet, even when it has been stretched on one axis.
+    const aspect = (paper.width - 2 * margin) * frame.width / ((paper.height - 2 * margin) * frame.height);
+    const width = cropWidth / bounds.width, height = cropHeight / bounds.height;
+    pageTransform = "matrix(" + [
+      bounds.cos * width, bounds.sin * cropWidth / bounds.height / aspect,
+      -bounds.sin * cropHeight / bounds.width * aspect, bounds.cos * height, 0, 0,
+    ].join(",") + ")";
+  }
   const boardWidth = mode === "crop" && display ? display.width : paper.width;
   const boardHeight = mode === "crop" && display ? display.height : paper.height;
   const previewColor = colorType === "grayscale" ? " grayscale" : "";
@@ -153,15 +167,24 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
     if (!number) return;
     setLayout((current) => {
       const pages = { ...current.edits?.[index] };
-      if (edit.crop || edit.frame || edit.removed) pages[number] = edit;
+      if (edit.crop || edit.frame || edit.rotation || edit.removed) pages[number] = edit;
       else delete pages[number];
       return { ...current, edits: { ...current.edits, [index]: pages } };
     });
   }
 
   function togglePageRemoval() {
-    const { crop, frame, removed } = pageEdit ?? {};
-    editPage({ crop, frame, ...(removed ? {} : { removed: true }) });
+    const { removed, ...edit } = pageEdit ?? {};
+    editPage({ ...edit, ...(removed ? {} : { removed: true }) });
+  }
+
+  function rotatePage(degrees: number) {
+    if (!display || removed) return;
+    const nextRotation = ((rotation + degrees + 180) % 360 + 360) % 360 - 180;
+    const nextBounds = rotatedPage(cropWidth, cropHeight, nextRotation);
+    const nextFrame = pageEdit?.frame && centreRotatedFrame(pageEdit.frame, nextBounds.width / bounds.width, nextBounds.height / bounds.height);
+    editPage({ ...pageEdit, rotation: nextRotation || undefined, frame: nextFrame });
+    setMode("arrange");
   }
 
   function switchFile(next: number) {
@@ -190,11 +213,20 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
                   className={"rounded-md px-3 py-1.5 font-bold " + (mode === tool ? "bg-neutral-900 text-white" : "hover:bg-neutral-200")}>{tool === "crop" ? "Crop" : "Arrange"}</button>
               ))}
             </div>
-            <label className="flex items-center gap-2">Zoom
-              <select value={zoom} onChange={(event) => setZoom(Number(event.target.value))} className="rounded-lg border border-neutral-400 p-1.5">
-                <option value={1}>Fit</option><option value={1.5}>1.5×</option><option value={2}>2×</option>
-              </select>
-            </label>
+            <div className="flex flex-wrap items-center gap-2">
+              <div role="group" aria-label="Page rotation" className="flex items-center gap-1">
+                <button type="button" title="Rotate page left 90°" aria-label="Rotate page left 90 degrees"
+                  className={buttonClass} disabled={!display || removed} onClick={() => rotatePage(-90)}><RotateCcw size={16} /></button>
+                <output aria-label="Page angle" className="min-w-[3.5em] text-center tabular-nums">{rotation}°</output>
+                <button type="button" title="Rotate page right 90°" aria-label="Rotate page right 90 degrees"
+                  className={buttonClass} disabled={!display || removed} onClick={() => rotatePage(90)}><RotateCw size={16} /></button>
+              </div>
+              <label className="flex items-center gap-2">Zoom
+                <select value={zoom} onChange={(event) => setZoom(Number(event.target.value))} className="rounded-lg border border-neutral-400 p-1.5">
+                  <option value={1}>Fit</option><option value={1.5}>1.5×</option><option value={2}>2×</option>
+                </select>
+              </label>
+            </div>
           </div>
           <div className="h-[48dvh] min-h-[220px] shrink-0 overflow-auto rounded-xl border border-neutral-200 bg-neutral-100 [container-type:size] md:h-auto md:min-h-0 md:flex-1" aria-busy={!removed && !display && !error}>
             {removed ? (
@@ -214,8 +246,9 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
                     <div ref={area} className="absolute outline outline-dashed outline-neutral-300" key={"arrange-" + index + "-" + number}
                       style={{ inset: (100 * margin / paper.height) + "% " + (100 * margin / paper.width) + "%" }}>
                       {frame ? (
-                        <PrintLayoutSelection area={area} rect={frame} label="page on paper" onChange={(next) => editPage({ ...pageEdit, frame: next })}>
-                          <div className="pointer-events-none absolute inset-0 overflow-hidden">
+                        <PrintLayoutSelection area={area} rect={frame} label="page on paper" onRotate={rotatePage}
+                          onChange={(next) => editPage({ ...pageEdit, frame: next })}>
+                          <div className="pointer-events-none absolute inset-0 overflow-hidden" style={{ transform: pageTransform }}>
                             <img src={display.url} alt="" draggable={false} className={"absolute max-w-none" + previewColor}
                               style={{ left: (-100 * crop.x / crop.width) + "%", top: (-100 * crop.y / crop.height) + "%",
                                 width: (100 / crop.width) + "%", height: (100 / crop.height) + "%" }} />
@@ -266,7 +299,7 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
                 {Object.keys(paperSizes).map((size) => <option key={size}>{size}</option>)}
               </select>
             </label>
-            <label className="font-bold">Orientation
+            <label className="font-bold">Paper orientation
               <select value={layout.orientation} onChange={(event) => setLayout({ ...layout, orientation: event.target.value as PrintLayout["orientation"] })} className={selectClass}>
                 <option value="portrait">Portrait</option><option value="landscape">Landscape</option>
               </select>
@@ -285,9 +318,9 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
           </label>
           <p className="text-neutral-600">{mode === "crop"
             ? "Drag the handles around what you want to keep. Then choose Arrange to place the cropped page on the paper."
-            : "Drag the page to move it. Drag the sides or corners to stretch it. The dashed line marks the printable area."}</p>
+            : "Drag the page to move it, the edges to stretch it, or the round handle to rotate it."}</p>
           <div className="flex flex-wrap gap-2">
-            {mode === "arrange" && <button type="button" className={buttonClass} disabled={removed || !pageEdit?.frame} onClick={() => editPage({ crop: pageEdit?.crop })}>Reset placement</button>}
+            {mode === "arrange" && <button type="button" className={buttonClass} disabled={removed || !pageEdit?.frame} onClick={() => editPage({ ...pageEdit, frame: undefined })}>Reset placement</button>}
             <button type="button" className={buttonClass} disabled={removed || !pageEdit} onClick={() => editPage({})}>Reset page</button>
           </div>
         </div>

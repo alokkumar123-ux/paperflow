@@ -9,7 +9,12 @@ export const paperSizes = {
 
 // Coordinates are fractions measured from the top-left of the visible source or printable area.
 export interface PageRect { x: number; y: number; width: number; height: number }
-export interface PageEdit { crop?: PageRect; frame?: PageRect; removed?: true }
+export interface PageEdit {
+  crop?: PageRect;
+  frame?: PageRect;
+  rotation?: number; // Clockwise degrees from the visible source orientation.
+  removed?: true;
+}
 type Trims = { left: number; top: number; right: number; bottom: number };
 
 export interface PrintLayout {
@@ -66,9 +71,11 @@ export function parsePrintLayout(input: unknown): PrintLayout | null {
       if (++total > 1000 || !/^[1-9]\d{0,8}$/.test(number) || !record(edit)) return null;
       const crop = parseRect(edit.crop), frame = parseRect(edit.frame);
       const removed = edit.removed === true;
+      const rotation = edit.rotation;
+      if (rotation !== undefined && (typeof rotation !== "number" || !Number.isInteger(rotation) || rotation < -180 || rotation >= 180)) return null;
       if ((edit.crop !== undefined && !crop) || (edit.frame !== undefined && !frame) ||
-          (edit.removed !== undefined && !removed) || (!crop && !frame && !removed)) return null;
-      pageEdits[Number(number)] = { ...(crop && { crop }), ...(frame && { frame }), ...(removed && { removed: true }) };
+          (edit.removed !== undefined && !removed) || (!crop && !frame && !removed && !rotation)) return null;
+      pageEdits[Number(number)] = { ...(crop && { crop }), ...(frame && { frame }), ...(rotation && { rotation }), ...(removed && { removed: true }) };
     }
     fileEdits[Number(index)] = pageEdits;
   }
@@ -80,6 +87,27 @@ export function paperGeometry(layout: PrintLayout) {
   const paper = paperSizes[layout.paper];
   const [width, height] = layout.orientation === "landscape" ? [paper.height, paper.width] : [paper.width, paper.height];
   return { width: width * 72 / 25.4, height: height * 72 / 25.4 };
+}
+
+export function rotatedPage(width: number, height: number, rotation: number) {
+  const radians = rotation * Math.PI / 180;
+  const cos = Math.cos(radians), sin = Math.sin(radians);
+  return {
+    cos, sin,
+    width: Math.abs(width * cos) + Math.abs(height * sin),
+    height: Math.abs(width * sin) + Math.abs(height * cos),
+  };
+}
+
+export function centreRotatedFrame(frame: PageRect, widthRatio: number, heightRatio: number): PageRect {
+  const width = frame.width * widthRatio, height = frame.height * heightRatio;
+  const fit = Math.min(1, 1 / width, 1 / height);
+  const nextWidth = width * fit, nextHeight = height * fit;
+  return {
+    x: Math.max(0, Math.min(1 - nextWidth, frame.x + (frame.width - nextWidth) / 2)),
+    y: Math.max(0, Math.min(1 - nextHeight, frame.y + (frame.height - nextHeight) / 2)),
+    width: nextWidth, height: nextHeight,
+  };
 }
 
 export function centredFrame(sourceWidth: number, sourceHeight: number, layout: PrintLayout): PageRect | null {
