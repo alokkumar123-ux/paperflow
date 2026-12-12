@@ -5,6 +5,7 @@ import { useEffect, useRef, useState } from "react";
 import { ChevronLeft, ChevronRight, ClipboardPaste, Copy, Loader2, Printer, RotateCcw, ScanFace, RotateCw, Trash2, Undo2, X } from "lucide-react";
 import type { PDFDocumentLoadingTask, PDFDocumentProxy, RenderTask } from "pdfjs-dist";
 import PrintLayoutSelection from "@/components/PrintLayoutSelection";
+import PersonMaskBrush from "@/components/PersonMaskBrush";
 import { authFetch } from "@/lib/auth-fetch";
 import { centreRotatedFrame, centredFrame, fullPage, initialPrintLayout, margin, maxPageCopies, paperGeometry, paperSizes, rotatedPage, type PageCopy, type PageEdit, type PageRect, type PrintLayout } from "@/lib/print-layout";
 import type { PrintOptions } from "@/lib/print-options";
@@ -72,6 +73,7 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
   const [cutouts, setCutouts] = useState<Record<number, { mask: string; url: string }>>({});
   const [processingBackground, setProcessingBackground] = useState(false);
   const [backgroundError, setBackgroundError] = useState("");
+  const [refinement, setRefinement] = useState<{ file: number; photo: Blob; mask: string }>();
   const copyPreviews = useRef(new Map<string, Preview>());
   const dialog = useRef<HTMLDialogElement>(null);
   const area = useRef<HTMLDivElement>(null);
@@ -196,7 +198,7 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
   const activeRotation = activeCopy?.rotation ?? (activeCopy ? 0 : rotation);
   const backgroundFile = activeCopy?.file ?? index;
   const photo = activeCopy ? copyPreviews.current.get(pagePreviewKey(activeCopy.file, activeCopy.page))?.blob : display?.blob;
-  const backgroundRemoved = !!layout.backgroundMasks?.[backgroundFile];
+  const backgroundMask = layout.backgroundMasks?.[backgroundFile];
   const canCopy = !!(display && number && !removed && (activeCopy || frame));
   const totalCopies = Object.values(layout.edits ?? {}).reduce((total, pages) =>
     total + Object.values(pages).reduce((count, edit) => count + (edit.copies?.length ?? 0), 0), 0);
@@ -219,9 +221,14 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
     setBackgroundError("");
   }
 
+  function saveCutout(fileIndex: number, cutout: { mask: string; url: string }) {
+    setCutouts((current) => ({ ...current, [fileIndex]: cutout }));
+    setLayout((current) => ({ ...current, backgroundMasks: { ...current.backgroundMasks, [fileIndex]: cutout.mask } }));
+  }
+
   async function toggleBackground() {
     if (!photo || processingBackground) return;
-    if (backgroundRemoved) {
+    if (backgroundMask) {
       restoreBackground(backgroundFile);
       return;
     }
@@ -233,9 +240,7 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
         const { removePersonBackground } = await import("@/lib/person-background");
         cutout = await removePersonBackground(photo);
       }
-      const { mask, url } = cutout;
-      setCutouts((current) => ({ ...current, [backgroundFile]: { mask, url } }));
-      setLayout((current) => ({ ...current, backgroundMasks: { ...current.backgroundMasks, [backgroundFile]: mask } }));
+      saveCutout(backgroundFile, cutout);
     } catch (error) {
       const message = error instanceof Error && error.message.startsWith("No clear person")
         ? error.message : "Could not remove this photo's background. Try again in an up-to-date browser.";
@@ -338,7 +343,7 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
 
   useEffect(() => {
     function handleClipboardKey(event: KeyboardEvent) {
-      if (!dialog.current?.open || !(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) return;
+      if (refinement || !dialog.current?.open || !(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) return;
       const key = event.key.toLowerCase();
       if (key === "c" && canCopy) {
         event.preventDefault();
@@ -509,8 +514,14 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
               <button type="button" disabled={processingBackground} onClick={toggleBackground}
                 className={buttonClass + " flex w-full items-center justify-center gap-2"} aria-busy={processingBackground}>
                 {processingBackground ? <Loader2 size={16} className="animate-spin" /> : <ScanFace size={16} />}
-                {processingBackground ? "Removing background…" : backgroundRemoved ? "Restore background" : "Remove background"}
+                {processingBackground ? "Removing background…" : backgroundMask ? "Restore background" : "Remove background"}
               </button>
+              {backgroundMask && (
+                <button type="button" disabled={processingBackground} className={buttonClass + " w-full"}
+                  onClick={() => setRefinement({ file: backgroundFile, photo, mask: backgroundMask })}>
+                  Refine background
+                </button>
+              )}
               {backgroundError && <p role="alert" className="text-red-700">{backgroundError}</p>}
             </div>
           )}
@@ -534,6 +545,10 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
           <Printer size={16} /> Print with layout
         </button>
       </footer>
+      {refinement && (
+        <PersonMaskBrush photo={refinement.photo} mask={refinement.mask} onClose={() => setRefinement(undefined)}
+          onApply={(cutout) => { saveCutout(refinement.file, cutout); setRefinement(undefined); }} />
+      )}
     </dialog>
   );
 }
