@@ -38,11 +38,13 @@ function adjust(rect: PageRect, handle: Handle, dx: number, dy: number): PageRec
   };
 }
 
-export default function PrintLayoutSelection({ area, rect, label, shade, onChange, onRotate, children }: {
+export default function PrintLayoutSelection({ area, rect, label, shade, selected = true, onSelect, onChange, onRotate, children }: {
   area: RefObject<HTMLDivElement | null>;
   rect: PageRect;
   label: string;
   shade?: boolean;
+  selected?: boolean;
+  onSelect?: () => void;
   onChange: (rect: PageRect) => void;
   onRotate?: (degrees: number) => void;
   children?: ReactNode;
@@ -106,14 +108,19 @@ export default function PrintLayoutSelection({ area, rect, label, shade, onChang
 
   const style: CSSProperties = {
     left: rect.x * 100 + "%", top: rect.y * 100 + "%", width: rect.width * 100 + "%", height: rect.height * 100 + "%",
-    outline: "1px solid #0284c7", boxShadow: shade ? "0 0 0 200vmax rgb(15 23 42 / 55%)" : undefined,
+    outline: selected ? "1px solid #0284c7" : undefined, boxShadow: shade ? "0 0 0 200vmax rgb(15 23 42 / 55%)" : undefined,
   };
   return (
     <div className="absolute select-none" style={style}>
       {children}
-      <button type="button" aria-label={"Move " + label} className="absolute inset-0 touch-none cursor-move focus-visible:outline-2 focus-visible:outline-sky-700"
-        {...handlers("move")} />
-      {onRotate && (
+      {selected ? (
+        <button type="button" aria-label={"Move " + label} className="absolute inset-0 touch-none cursor-move focus-visible:outline-2 focus-visible:outline-sky-700"
+          {...handlers("move")} />
+      ) : (
+        <button type="button" aria-label={"Select " + label} className="absolute inset-0 cursor-pointer hover:outline hover:outline-sky-400 focus-visible:outline-2 focus-visible:outline-sky-700"
+          onClick={onSelect} />
+      )}
+      {selected && onRotate && (
         <button type="button" aria-label="Drag to rotate page" title="Drag to rotate · Shift for 15° steps"
           className="absolute -top-3 left-[70%] z-20 grid size-7 -translate-x-1/2 -translate-y-1/2 touch-none cursor-grab place-items-center rounded-full border border-sky-600 bg-white text-sky-700 shadow-sm active:cursor-grabbing"
           onPointerDown={beginRotation} onPointerMove={rotate}
@@ -129,7 +136,7 @@ export default function PrintLayoutSelection({ area, rect, label, shade, onChang
           <RotateCw size={15} aria-hidden />
         </button>
       )}
-      {handles.map(([handle, position, name]) => (
+      {selected && handles.map(([handle, position, name]) => (
         <button key={handle} type="button" aria-label={"Resize " + label + " from " + name} {...handlers(handle)}
           className={"absolute z-10 flex h-6 w-6 -translate-x-1/2 -translate-y-1/2 touch-none items-center justify-center focus-visible:outline-2 focus-visible:outline-sky-700 " + position}>
           <span className="pointer-events-none h-2.5 w-2.5 rounded-[2px] border border-sky-600 bg-white shadow-sm" />

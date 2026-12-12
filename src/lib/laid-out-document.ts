@@ -1,5 +1,5 @@
 import { Readable } from "node:stream";
-import { PDFDocument, clip, concatTransformationMatrix, degrees, endPath, popGraphicsState, pushGraphicsState, rectangle, type PDFPage } from "pdf-lib";
+import { PDFDocument, clip, concatTransformationMatrix, degrees, endPath, popGraphicsState, pushGraphicsState, rectangle, type PDFEmbeddedPage, type PDFPage } from "pdf-lib";
 import { maxFileBytes } from "@/lib/collections";
 import { orderFiles, shopObject } from "@/lib/order-files";
 import { centredFrame, fullPage, margin, paperGeometry, rotatedPage, type PageEdit, type PageRect, type PrintLayout } from "@/lib/print-layout";
@@ -89,42 +89,63 @@ export async function hasPrintablePages(file: OrderFile, shopId: string, layout:
   return getSelectedPageNumbers(file.pageRange, total).some((page) => !edits[page]?.removed);
 }
 
-export async function makeLaidOutDocument(file: OrderFile, shopId: string, layout: PrintLayout, preview = false, index = 0) {
-  const { original, format } = await checkedSource(file, shopId);
-  const [bytes] = await original.download();
-  return renderPrintLayout(bytes, format, file.pageRange, layout, preview, index);
+type LayoutSource = { bytes: Uint8Array; format: "pdf" | "image"; pageRange: string };
+
+export async function makeLaidOutDocument(files: OrderFile[], shopId: string, layout: PrintLayout, preview: boolean, index: number) {
+  async function readFile(fileIndex: number): Promise<LayoutSource> {
+    const file = files[fileIndex];
+    if (!file) throw new RequestError(422, "The copied page's file is unavailable.");
+    const { original, format } = await checkedSource(file, shopId);
+    const [bytes] = await original.download();
+    return { bytes, format, pageRange: file.pageRange };
+  }
+
+  const { bytes, format, pageRange } = await readFile(index);
+  return renderPrintLayout(bytes, format, pageRange, layout, preview, index, readFile);
 }
 
 export async function renderPrintLayout(
   bytes: Uint8Array, format: "pdf" | "image", pageRange: string, layout: PrintLayout, preview = false, index = 0,
+  readCopySource?: (fileIndex: number) => Promise<LayoutSource>,
 ) {
   const output = await PDFDocument.create();
   const { width, height } = paperGeometry(layout);
-  const addSheet = () => output.addPage([width, height]);
   const edits = layout.edits?.[index];
   const trim = layout.trim;
   const baseCrop = trim
     ? { x: trim.left / 100, y: trim.top / 100, width: (100 - trim.left - trim.right) / 100, height: (100 - trim.top - trim.bottom) / 100 }
     : fullPage;
+  const embeddedPages = new WeakMap<PDFPage, Map<string, PDFEmbeddedPage>>();
 
-  if (format === "pdf") {
-    let source: PDFDocument;
+  async function loadSource(source: LayoutSource) {
+    if (source.format === "image") {
+      try {
+        const image = source.bytes[0] === 255 && source.bytes[1] === 216
+          ? await output.embedJpg(source.bytes) : await output.embedPng(source.bytes);
+        return { image, selected: [1] } as const;
+      } catch {
+        throw new RequestError(422, "Print layout supports PNG and JPEG images. Use the original layout for other formats.");
+      }
+    }
+
+    let pdf: PDFDocument;
     try {
-      source = await PDFDocument.load(bytes, { updateMetadata: false });
-      const form = source.getForm();
+      pdf = await PDFDocument.load(source.bytes, { updateMetadata: false });
+      const form = pdf.getForm();
       if (form.getFields().length) form.flatten({ updateFieldAppearances: false });
     } catch {
       throw new RequestError(422, "PaperFlow could not lay out this PDF. Try printing with the original layout.");
     }
-    const total = source.getPageCount();
+    const total = pdf.getPageCount();
     if (!total) throw new RequestError(422, "This PDF has no pages.");
-    const selected = getSelectedPageNumbers(pageRange, total).filter((number) => !edits?.[number]?.removed);
-    if (!selected.length) throw new RequestError(422, "This file has no pages left to print.");
-    for (const number of preview ? selected.slice(0, 1) : selected) {
-      const page = source.getPage(number - 1);
-      const sheet = addSheet();
-      // An empty page still occupies its original position in the selected range.
-      if (!page.node.Contents()) continue;
+    return { pdf, selected: getSelectedPageNumbers(source.pageRange, total) } as const;
+  }
+
+  async function drawSource(source: Awaited<ReturnType<typeof loadSource>>, number: number, sheet: PDFPage, edit?: PageEdit) {
+    const region = edit?.crop ?? baseCrop;
+    if (source.pdf) {
+      const page = source.pdf.getPage(number - 1);
+      if (!page.node.Contents()) return;
       const rotation = (page.getRotation().angle + 360) % 360;
       const media = page.getMediaBox(), visible = page.getCropBox();
       const x = Math.max(visible.x, media.x), y = Math.max(visible.y, media.y);
@@ -132,8 +153,12 @@ export async function renderPrintLayout(
         width: Math.min(visible.x + visible.width, media.x + media.width) - x,
         height: Math.min(visible.y + visible.height, media.y + media.height) - y };
       if (box.width <= 0 || box.height <= 0) throw new RequestError(422, "This PDF has an invalid page boundary.");
-      const edit = edits?.[number];
-      const embedded = await output.embedPage(page, cropBox(box, edit?.crop ?? baseCrop, rotation));
+      const cropped = cropBox(box, region, rotation);
+      const cacheKey = [cropped.left, cropped.bottom, cropped.right, cropped.top].join(",");
+      const cached = embeddedPages.get(page) ?? new Map<string, PDFEmbeddedPage>();
+      const embedded = cached.get(cacheKey) ?? await output.embedPage(page, cropped);
+      cached.set(cacheKey, embedded);
+      embeddedPages.set(page, cached);
       const sideways = rotation === 90 || rotation === 270;
       const placement = placePage(sheet, sideways ? embedded.height : embedded.width,
         sideways ? embedded.width : embedded.height, layout, edit);
@@ -144,29 +169,42 @@ export async function renderPrintLayout(
         height: sideways ? placement.width : placement.height,
         rotate: degrees(-rotation),
       });
-      if (edit?.rotation) sheet.pushOperators(popGraphicsState());
+    } else {
+      const image = source.image;
+      // Use 300 pixels per inch when an image is printed at actual size.
+      const pointsPerPixel = 72 / 300;
+      const crop = cropBox({ x: 0, y: 0, width: image.width, height: image.height }, region, 0);
+      const sourceWidth = crop.right - crop.left, sourceHeight = crop.top - crop.bottom;
+      const placed = placePage(sheet, sourceWidth * pointsPerPixel, sourceHeight * pointsPerPixel, layout, edit);
+      const scaleX = placed.width / sourceWidth, scaleY = placed.height / sourceHeight;
+      sheet.pushOperators(pushGraphicsState(), rectangle(placed.x, placed.y, placed.width, placed.height), clip(), endPath());
+      sheet.drawImage(image, { x: placed.x - crop.left * scaleX, y: placed.y - crop.bottom * scaleY,
+        width: image.width * scaleX, height: image.height * scaleY });
+      sheet.pushOperators(popGraphicsState());
     }
-  } else {
-    if (edits?.[1]?.removed) throw new RequestError(422, "This file has no pages left to print.");
-    let image;
-    try {
-      image = bytes[0] === 255 && bytes[1] === 216 ? await output.embedJpg(bytes) : await output.embedPng(bytes);
-    } catch {
-      throw new RequestError(422, "Print layout supports PNG and JPEG images. Use the original layout for other formats.");
-    }
-    const sheet = addSheet();
-    // Use 300 pixels per inch when an image is printed at actual size.
-    const pointsPerPixel = 72 / 300;
-    const edit = edits?.[1];
-    const crop = cropBox({ x: 0, y: 0, width: image.width, height: image.height }, edit?.crop ?? baseCrop, 0);
-    const sourceWidth = crop.right - crop.left, sourceHeight = crop.top - crop.bottom;
-    const placed = placePage(sheet, sourceWidth * pointsPerPixel, sourceHeight * pointsPerPixel, layout, edit);
-    const scaleX = placed.width / sourceWidth, scaleY = placed.height / sourceHeight;
-    sheet.pushOperators(pushGraphicsState(), rectangle(placed.x, placed.y, placed.width, placed.height), clip(), endPath());
-    sheet.drawImage(image, { x: placed.x - crop.left * scaleX, y: placed.y - crop.bottom * scaleY,
-      width: image.width * scaleX, height: image.height * scaleY });
-    sheet.pushOperators(popGraphicsState());
     if (edit?.rotation) sheet.pushOperators(popGraphicsState());
+  }
+
+  const source = await loadSource({ bytes, format, pageRange });
+  const sources = new Map([[index, source]]);
+  const selected = source.selected.filter((number) => !edits?.[number]?.removed);
+  if (!selected.length) throw new RequestError(422, "This file has no pages left to print.");
+  for (const number of preview ? selected.slice(0, 1) : selected) {
+    const sheet = output.addPage([width, height]);
+    const edit = edits?.[number];
+    await drawSource(source, number, sheet, edit);
+    for (const copy of edit?.copies ?? []) {
+      let copiedSource = sources.get(copy.file);
+      if (!copiedSource) {
+        if (!readCopySource) throw new RequestError(422, "The copied page's file is unavailable.");
+        copiedSource = await loadSource(await readCopySource(copy.file));
+        sources.set(copy.file, copiedSource);
+      }
+      if (!copiedSource.selected.some((page) => page === copy.page)) {
+        throw new RequestError(422, "The copied page is unavailable.");
+      }
+      await drawSource(copiedSource, copy.page, sheet, copy);
+    }
   }
 
   return output.save();

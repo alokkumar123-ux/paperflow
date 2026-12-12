@@ -2,11 +2,11 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { ChevronLeft, ChevronRight, Loader2, Printer, RotateCcw, RotateCw, Trash2, Undo2, X } from "lucide-react";
+import { ChevronLeft, ChevronRight, ClipboardPaste, Copy, Loader2, Printer, RotateCcw, RotateCw, Trash2, Undo2, X } from "lucide-react";
 import type { PDFDocumentLoadingTask, PDFDocumentProxy, RenderTask } from "pdfjs-dist";
 import PrintLayoutSelection from "@/components/PrintLayoutSelection";
 import { authFetch } from "@/lib/auth-fetch";
-import { centreRotatedFrame, centredFrame, fullPage, initialPrintLayout, margin, paperGeometry, paperSizes, rotatedPage, type PageEdit, type PrintLayout } from "@/lib/print-layout";
+import { centreRotatedFrame, centredFrame, fullPage, initialPrintLayout, margin, maxPageCopies, paperGeometry, paperSizes, rotatedPage, type PageCopy, type PageEdit, type PageRect, type PrintLayout } from "@/lib/print-layout";
 import type { PrintOptions } from "@/lib/print-options";
 import { getSelectedPageNumbers } from "@/lib/utils";
 
@@ -21,10 +21,38 @@ interface Props {
   onPrint: (layout: PrintLayout | undefined, colorType: PrintOptions["colorType"]) => void;
 }
 
-type Preview = { url: string; width: number; height: number };
+type Preview = { url: string; width: number; height: number; blob?: Blob };
 type Source = { index: number; pages: number[] } & ({ pdf: PDFDocumentProxy } | { image: Preview });
 const selectClass = "mt-1 block w-full rounded-lg border border-neutral-400 bg-white p-2 font-normal";
 const buttonClass = "rounded-lg border border-neutral-400 px-3 py-2 font-bold hover:bg-neutral-100 disabled:opacity-40";
+
+function normalizeAngle(angle: number) {
+  return ((angle + 180) % 360 + 360) % 360 - 180;
+}
+
+function pagePreviewKey(file: number, page: number) {
+  return file + ":" + page;
+}
+
+function layoutArtwork(source: Preview, crop: PageRect, frame: PageRect, rotation: number, paper: { width: number; height: number }, colorClass: string) {
+  let transform: string | undefined;
+  if (rotation) {
+    const width = source.width * crop.width, height = source.height * crop.height;
+    const bounds = rotatedPage(width, height, rotation);
+    const aspect = (paper.width - 2 * margin) * frame.width / ((paper.height - 2 * margin) * frame.height);
+    transform = "matrix(" + [
+      bounds.cos * width / bounds.width, bounds.sin * width / bounds.height / aspect,
+      -bounds.sin * height / bounds.width * aspect, bounds.cos * height / bounds.height, 0, 0,
+    ].join(",") + ")";
+  }
+  return (
+    <div className="pointer-events-none absolute inset-0 overflow-hidden" style={{ transform }}>
+      <img src={source.url} alt="" draggable={false} className={"absolute max-w-none" + colorClass}
+        style={{ left: (-100 * crop.x / crop.width) + "%", top: (-100 * crop.y / crop.height) + "%",
+          width: (100 / crop.width) + "%", height: (100 / crop.height) + "%" }} />
+    </div>
+  );
+}
 
 export default function PrintLayoutDialog({ orderId, ticketNumber, files, initialIndex, jobSummary, orderColor, onClose, onPrint }: Props) {
   const [layout, setLayout] = useState(initialPrintLayout);
@@ -38,13 +66,24 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
   const [fileError, setFileError] = useState("");
   const [pageError, setPageError] = useState("");
   const [zoom, setZoom] = useState(1);
+  const [clipboard, setClipboard] = useState<PageCopy>();
+  const [selectedCopy, setSelectedCopy] = useState<number | null>(null);
+  const [clipboardStatus, setClipboardStatus] = useState("");
+  const copyPreviews = useRef(new Map<string, Preview>());
   const dialog = useRef<HTMLDialogElement>(null);
   const area = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     const element = dialog.current;
     element?.showModal();
-    return () => { element?.close(); };
+    const previews = copyPreviews.current;
+    return () => {
+      element?.close();
+      for (const copy of previews.values()) {
+        if (copy.blob) URL.revokeObjectURL(copy.url);
+      }
+      previews.clear();
+    };
   }, []);
 
   useEffect(() => {
@@ -84,7 +123,7 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
           if (!signal.aborted) {
             setPageCounts((current) => ({ ...current, [index]: 1 }));
             setSource({ index, pages: [1], image: {
-              url: imageUrl, width: image.naturalWidth * pointsPerPixel, height: image.naturalHeight * pointsPerPixel,
+              url: imageUrl, blob, width: image.naturalWidth * pointsPerPixel, height: image.naturalHeight * pointsPerPixel,
             } });
           }
         }
@@ -120,7 +159,7 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
         const canvas = document.createElement("canvas");
         canvas.width = Math.ceil(viewport.width);
         canvas.height = Math.ceil(viewport.height);
-        render = page.render({ canvas, viewport });
+        render = page.render({ canvas, viewport, background: "rgba(0,0,0,0)" });
         await render.promise;
         if (!cancelled) setPreview({ url: canvas.toDataURL(), width, height, source: current, number: pageNumber });
       } catch {
@@ -149,16 +188,13 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
   const bounds = rotatedPage(cropWidth, cropHeight, rotation);
   const frame = display && (pageEdit?.frame ?? centredFrame(bounds.width, bounds.height, layout));
   const paper = paperGeometry(layout);
-  let pageTransform: string | undefined;
-  if (frame && rotation) {
-    // The selection stays aligned to the sheet, even when it has been stretched on one axis.
-    const aspect = (paper.width - 2 * margin) * frame.width / ((paper.height - 2 * margin) * frame.height);
-    const width = cropWidth / bounds.width, height = cropHeight / bounds.height;
-    pageTransform = "matrix(" + [
-      bounds.cos * width, bounds.sin * cropWidth / bounds.height / aspect,
-      -bounds.sin * cropHeight / bounds.width * aspect, bounds.cos * height, 0, 0,
-    ].join(",") + ")";
-  }
+  const copies = pageEdit?.copies ?? [];
+  const activeCopy = selectedCopy === null ? undefined : copies[selectedCopy];
+  const activeRotation = activeCopy?.rotation ?? (activeCopy ? 0 : rotation);
+  const canCopy = !!(display && number && !removed && (activeCopy || frame));
+  const totalCopies = Object.values(layout.edits ?? {}).reduce((total, pages) =>
+    total + Object.values(pages).reduce((count, edit) => count + (edit.copies?.length ?? 0), 0), 0);
+  const canPaste = !!(clipboard && number && display && !removed && totalCopies < maxPageCopies);
   const boardWidth = mode === "crop" && display ? display.width : paper.width;
   const boardHeight = mode === "crop" && display ? display.height : paper.height;
   const previewColor = colorType === "grayscale" ? " grayscale" : "";
@@ -167,7 +203,7 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
     if (!number) return;
     setLayout((current) => {
       const pages = { ...current.edits?.[index] };
-      if (edit.crop || edit.frame || edit.rotation || edit.removed) pages[number] = edit;
+      if (edit.crop || edit.frame || edit.rotation || edit.removed || edit.copies?.length) pages[number] = edit;
       else delete pages[number];
       return { ...current, edits: { ...current.edits, [index]: pages } };
     });
@@ -178,21 +214,97 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
     editPage({ ...edit, ...(removed ? {} : { removed: true }) });
   }
 
+  function editCopy(copyIndex: number, change: Partial<PageCopy>) {
+    editPage({ ...pageEdit, copies: copies.map((copy, i) => i === copyIndex ? { ...copy, ...change } : copy) });
+  }
+
+  function copySelection() {
+    if (!canCopy || !display || !number) return;
+    if (activeCopy) {
+      setClipboard(activeCopy);
+    } else if (frame) {
+      const key = pagePreviewKey(index, number);
+      if (!copyPreviews.current.has(key)) {
+        copyPreviews.current.set(key, display.blob ? { ...display, url: URL.createObjectURL(display.blob) } : display);
+      }
+      setClipboard({ file: index, page: number, crop, frame, rotation: rotation || undefined });
+    }
+    setClipboardStatus("Copied. Choose a page and select Paste.");
+  }
+
+  function pasteSelection() {
+    if (!canPaste || !clipboard) return;
+    const copied = clipboard.frame;
+    // Offset the copy so it can be seen immediately, including when the source fills the sheet.
+    const factor = Math.min(1, 0.94 / copied.width, 0.94 / copied.height);
+    const width = copied.width * factor, height = copied.height * factor;
+    const offset = (start: number, size: number) => start + size + 0.035 <= 1 ? start + 0.035 : Math.max(0, start - 0.035);
+    const x = offset(copied.x, width), y = offset(copied.y, height);
+    editPage({ ...pageEdit, copies: [...copies, { ...clipboard, frame: { x, y, width, height } }] });
+    setSelectedCopy(copies.length);
+    setMode("arrange");
+    setClipboardStatus("Pasted. Move or resize the selected copy.");
+  }
+
+  function removeCopy() {
+    editPage({ ...pageEdit, copies: copies.filter((_, i) => i !== selectedCopy) });
+    setSelectedCopy(null);
+  }
+
+  function rotateCopy(copyIndex: number, copy: PageCopy, source: Preview, degrees: number) {
+    const current = copy.rotation ?? 0;
+    const rotation = normalizeAngle(current + degrees);
+    const width = source.width * copy.crop.width, height = source.height * copy.crop.height;
+    const before = rotatedPage(width, height, current), after = rotatedPage(width, height, rotation);
+    editCopy(copyIndex, { rotation: rotation || undefined, frame: centreRotatedFrame(copy.frame, after.width / before.width, after.height / before.height) });
+  }
+
+  function rotateSelection(degrees: number) {
+    if (!activeCopy || selectedCopy === null) {
+      rotatePage(degrees);
+      return;
+    }
+    const source = copyPreviews.current.get(pagePreviewKey(activeCopy.file, activeCopy.page));
+    if (source) rotateCopy(selectedCopy, activeCopy, source, degrees);
+  }
+
   function rotatePage(degrees: number) {
     if (!display || removed) return;
-    const nextRotation = ((rotation + degrees + 180) % 360 + 360) % 360 - 180;
+    const nextRotation = normalizeAngle(rotation + degrees);
     const nextBounds = rotatedPage(cropWidth, cropHeight, nextRotation);
     const nextFrame = pageEdit?.frame && centreRotatedFrame(pageEdit.frame, nextBounds.width / bounds.width, nextBounds.height / bounds.height);
     editPage({ ...pageEdit, rotation: nextRotation || undefined, frame: nextFrame });
     setMode("arrange");
   }
 
+  function switchPage(next: number) {
+    setPosition(next);
+    setSelectedCopy(null);
+  }
+
   function switchFile(next: number) {
     setFileError("");
     setPageError("");
     setIndex(next);
-    setPosition(0);
+    switchPage(0);
   }
+
+  useEffect(() => {
+    function handleClipboardKey(event: KeyboardEvent) {
+      if (!dialog.current?.open || !(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) return;
+      const key = event.key.toLowerCase();
+      if (key === "c" && canCopy) {
+        event.preventDefault();
+        copySelection();
+      } else if (key === "v" && canPaste) {
+        event.preventDefault();
+        pasteSelection();
+      }
+    }
+
+    document.addEventListener("keydown", handleClipboardKey);
+    return () => document.removeEventListener("keydown", handleClipboardKey);
+  });
 
   return (
     <dialog ref={dialog} aria-labelledby="print-layout-title" onCancel={onClose}
@@ -209,17 +321,22 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
           <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 text-sm">
             <div className="flex gap-1 rounded-lg bg-neutral-100 p-1" role="group" aria-label="Editing tool">
               {(["crop", "arrange"] as const).map((tool) => (
-                <button key={tool} type="button" aria-pressed={mode === tool} onClick={() => setMode(tool)}
+                <button key={tool} type="button" aria-pressed={mode === tool} onClick={() => { setMode(tool); if (tool === "crop") setSelectedCopy(null); }}
                   className={"rounded-md px-3 py-1.5 font-bold " + (mode === tool ? "bg-neutral-900 text-white" : "hover:bg-neutral-200")}>{tool === "crop" ? "Crop" : "Arrange"}</button>
               ))}
             </div>
             <div className="flex flex-wrap items-center gap-2">
+              <div role="group" aria-label="Copy and paste" className="flex items-center gap-1">
+                <button type="button" disabled={!canCopy} onClick={copySelection} className={buttonClass + " flex items-center gap-1"}><Copy size={15} /> Copy</button>
+                <button type="button" disabled={!canPaste} onClick={pasteSelection} className={buttonClass + " flex items-center gap-1"}><ClipboardPaste size={15} /> Paste</button>
+              </div>
+              <span className="sr-only" role="status">{clipboardStatus}</span>
               <div role="group" aria-label="Page rotation" className="flex items-center gap-1">
                 <button type="button" title="Rotate page left 90°" aria-label="Rotate page left 90 degrees"
-                  className={buttonClass} disabled={!display || removed} onClick={() => rotatePage(-90)}><RotateCcw size={16} /></button>
-                <output aria-label="Page angle" className="min-w-[3.5em] text-center tabular-nums">{rotation}°</output>
+                  className={buttonClass} disabled={!display || removed} onClick={() => rotateSelection(-90)}><RotateCcw size={16} /></button>
+                <output aria-label="Page angle" className="min-w-[3.5em] text-center tabular-nums">{activeRotation}°</output>
                 <button type="button" title="Rotate page right 90°" aria-label="Rotate page right 90 degrees"
-                  className={buttonClass} disabled={!display || removed} onClick={() => rotatePage(90)}><RotateCw size={16} /></button>
+                  className={buttonClass} disabled={!display || removed} onClick={() => rotateSelection(90)}><RotateCw size={16} /></button>
               </div>
               <label className="flex items-center gap-2">Zoom
                 <select value={zoom} onChange={(event) => setZoom(Number(event.target.value))} className="rounded-lg border border-neutral-400 p-1.5">
@@ -247,16 +364,25 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
                       style={{ inset: (100 * margin / paper.height) + "% " + (100 * margin / paper.width) + "%" }}>
                       {frame ? (
                         <PrintLayoutSelection area={area} rect={frame} label="page on paper" onRotate={rotatePage}
+                          selected={selectedCopy === null} onSelect={() => setSelectedCopy(null)}
                           onChange={(next) => editPage({ ...pageEdit, frame: next })}>
-                          <div className="pointer-events-none absolute inset-0 overflow-hidden" style={{ transform: pageTransform }}>
-                            <img src={display.url} alt="" draggable={false} className={"absolute max-w-none" + previewColor}
-                              style={{ left: (-100 * crop.x / crop.width) + "%", top: (-100 * crop.y / crop.height) + "%",
-                                width: (100 / crop.width) + "%", height: (100 / crop.height) + "%" }} />
-                          </div>
+                          {layoutArtwork(display, crop, frame, rotation, paper, previewColor)}
                         </PrintLayoutSelection>
                       ) : (
                         <p role="alert" className="p-4 text-center text-sm">This page is too large at actual size. Choose Fit and center or crop the page.</p>
                       )}
+                      {copies.map((copy, copyIndex) => {
+                        const source = copyPreviews.current.get(pagePreviewKey(copy.file, copy.page));
+                        if (!source) return null;
+                        return (
+                          <PrintLayoutSelection key={copyIndex} area={area} rect={copy.frame} label={"copy " + (copyIndex + 1)}
+                            selected={selectedCopy === copyIndex} onSelect={() => setSelectedCopy(copyIndex)}
+                            onChange={(next) => editCopy(copyIndex, { frame: next })}
+                            onRotate={(delta) => rotateCopy(copyIndex, copy, source, delta)}>
+                            {layoutArtwork(source, copy.crop, copy.frame, copy.rotation ?? 0, paper, previewColor)}
+                          </PrintLayoutSelection>
+                        );
+                      })}
                     </div>
                   )}
                 </div>
@@ -277,15 +403,15 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
           {active && <div>
             <label htmlFor="layout-page" className="block font-bold">Page</label>
             <div className="mt-1 flex items-stretch gap-1">
-              <button type="button" aria-label="Previous page" className={buttonClass} disabled={position === 0} onClick={() => setPosition(position - 1)}><ChevronLeft size={16} /></button>
-              <select id="layout-page" value={position} onChange={(event) => setPosition(Number(event.target.value))}
+              <button type="button" aria-label="Previous page" className={buttonClass} disabled={position === 0} onClick={() => switchPage(position - 1)}><ChevronLeft size={16} /></button>
+              <select id="layout-page" value={position} onChange={(event) => switchPage(Number(event.target.value))}
                 className="min-w-0 flex-1 rounded-lg border border-neutral-400 bg-white p-2">
                 {active.pages.map((page, i) => {
                   const edit = layout.edits?.[index]?.[page];
                   return <option key={page} value={i}>Page {page}{edit?.removed ? " · Removed" : edit ? " · Edited" : ""}</option>;
                 })}
               </select>
-              <button type="button" aria-label="Next page" className={buttonClass} disabled={position >= active.pages.length - 1} onClick={() => setPosition(position + 1)}><ChevronRight size={16} /></button>
+              <button type="button" aria-label="Next page" className={buttonClass} disabled={position >= active.pages.length - 1} onClick={() => switchPage(position + 1)}><ChevronRight size={16} /></button>
               <button type="button" title={removed ? "Restore page" : "Remove page from print job"} aria-label={removed ? "Restore page" : "Remove page from print job"}
                 onClick={togglePageRemoval} className={buttonClass + (removed ? "" : " text-red-700 hover:bg-red-50")}>
                 {removed ? <Undo2 size={16} /> : <Trash2 size={16} />}
@@ -316,12 +442,27 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
               <option value="fit">Fit and center</option><option value="actual">Actual size and center</option>
             </select>
           </label>
+          {mode === "arrange" && !removed && copies.length > 0 && (
+            <div className="flex items-end gap-2">
+              <label className="min-w-0 flex-1 font-bold">Content on page
+                <select value={selectedCopy ?? -1} className={selectClass} onChange={(event) => {
+                  const next = Number(event.target.value);
+                  setSelectedCopy(next < 0 ? null : next);
+                }}>
+                  <option value={-1}>Original page</option>
+                  {copies.map((_, i) => <option key={i} value={i}>Copy {i + 1}</option>)}
+                </select>
+              </label>
+              <button type="button" aria-label="Remove selected copy" title="Remove selected copy" disabled={!activeCopy}
+                onClick={removeCopy} className={buttonClass + " text-red-700"}><Trash2 size={16} /></button>
+            </div>
+          )}
           <p className="text-neutral-600">{mode === "crop"
             ? "Drag the handles around what you want to keep. Then choose Arrange to place the cropped page on the paper."
             : "Drag the page to move it, the edges to stretch it, or the round handle to rotate it."}</p>
           <div className="flex flex-wrap gap-2">
-            {mode === "arrange" && <button type="button" className={buttonClass} disabled={removed || !pageEdit?.frame} onClick={() => editPage({ ...pageEdit, frame: undefined })}>Reset placement</button>}
-            <button type="button" className={buttonClass} disabled={removed || !pageEdit} onClick={() => editPage({})}>Reset page</button>
+            {mode === "arrange" && <button type="button" className={buttonClass} disabled={removed || !!activeCopy || !pageEdit?.frame} onClick={() => editPage({ ...pageEdit, frame: undefined })}>Reset placement</button>}
+            <button type="button" className={buttonClass} disabled={removed || !pageEdit} onClick={() => { editPage({}); setSelectedCopy(null); }}>Reset page</button>
           </div>
         </div>
       </div>

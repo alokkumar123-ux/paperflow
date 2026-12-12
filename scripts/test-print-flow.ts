@@ -286,8 +286,13 @@ const { orderId: removalOrderId } = await result(await create.POST(request(buyer
   ...input, color: "color", submissionId: removalSubmission, files: removalFiles,
 })));
 const removed = { removed: true } as const;
+const pastedFrame = { x: 0.2, y: 0.5, width: 0.3, height: 0.4 };
+const crossFileCopy = { file: 0, page: 2, crop, frame: pastedFrame, rotation: -90 };
+const sameFileCopy = { file: 1, page: 3, crop, frame: pastedFrame };
 const removalLayout = {
-  ...initialPrintLayout, edits: { 0: { 2: removed }, 1: { 1: removed, 3: { crop, frame, rotation: 30 } } },
+  ...initialPrintLayout, edits: { 0: { 2: removed }, 1: { 1: removed, 3: {
+    crop, frame, rotation: 30, copies: [crossFileCopy, sameFileCopy],
+  } } },
 };
 assert.deepEqual(parsePrintLayout(removalLayout), removalLayout);
 assert.equal(parsePrintLayout({ ...initialPrintLayout, edits: { 0: { 1: { removed: "true" } } } }), null);
@@ -310,7 +315,10 @@ const remaining = await layoutRoute.GET(new Request(removalUrl));
 assert.equal(remaining.status, 200);
 const remainingPdf = await PDFDocument.load(await remaining.arrayBuffer());
 assert.equal(remainingPdf.getPageCount(), 1);
-const [rotationMatrix, localOrigin, , localScale] = transforms(remainingPdf, 0);
+const drawn = transforms(remainingPdf, 0);
+const [rotationMatrix, localOrigin, , localScale] = drawn;
+assert.equal(drawn.length, 14);
+assert.ok(drawn[5][1] > 0 && drawn[5][2] < 0);
 const remainingSheet = remainingPdf.getPage(0).getSize();
 const croppedWidth = sourceSize.width * crop.width, croppedHeight = sourceSize.height * crop.height;
 const targetWidth = (remainingSheet.width - 2 * margin) * frame.width;
@@ -324,6 +332,7 @@ assert.ok(Math.abs(-rotationMatrix[1] * croppedWidth + rotationMatrix[3] * cropp
 assert.ok(Math.abs(localOrigin[4] + croppedWidth / 2) < 0.001);
 assert.ok(Math.abs(localOrigin[5] + croppedHeight / 2) < 0.001);
 assert.deepEqual(localScale.slice(0, 4), [1, 0, 0, 1]);
+assert.ok(Math.abs(drawn[10][4] - (margin + (remainingSheet.width - 2 * margin) * pastedFrame.x)) < 0.001);
 
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/0VwAAAAASUVORK5CYII=", "base64");
 const rotatedImage = await PDFDocument.load(await renderPrintLayout(png, "image", "", {
@@ -334,5 +343,5 @@ assert.ok(Math.abs(imageRotation[0]) < 0.001 && Math.abs(imageRotation[3]) < 0.0
 assert.ok(imageRotation[1] > 0 && imageRotation[2] < 0);
 const [removalOriginal] = await adminStorage.bucket().file(removalFiles[1].path).download();
 assert.deepEqual(new Uint8Array(removalOriginal), content);
-console.log("PaperFlow emulator smoke test passed: roles, uploads, order pricing, settings, signed print, page removal, page rotation, centred layouts, readiness and cleanup.");
+console.log("PaperFlow emulator smoke test passed: roles, uploads, order pricing, settings, signed print, page removal, page rotation, pasted pages, centred layouts, readiness and cleanup.");
 process.exit(0);

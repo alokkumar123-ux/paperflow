@@ -9,12 +9,13 @@ export async function POST(request: Request) {
   try {
     const { orderId, index, mode, layout: input } = await request.json();
     const { order } = await requireOrder(request, orderId);
-    const file = Number.isInteger(index) ? orderFiles(order)[index] : undefined;
+    const files = orderFiles(order);
+    const file = Number.isInteger(index) ? files[index] : undefined;
     if (!file?.path || order.status === "completed") throw new RequestError(404, "File is unavailable.");
     if (mode === "source") return await layoutSourceResponse(file, order.shopId);
     const layout = parsePrintLayout(input);
     if (!layout) throw new RequestError(400, "Check the paper size and page layout.");
-    return layoutPdfResponse(await makeLaidOutDocument(file, order.shopId, layout, true, index));
+    return layoutPdfResponse(await makeLaidOutDocument(files, order.shopId, layout, true, index));
   } catch (error) { return apiError(error); }
 }
 
@@ -36,10 +37,11 @@ export async function GET(request: Request) {
     }
     const order = (await adminDb.collection(collections.orders).doc(attempt.orderId).get()).data();
     const index = attempt.fileIndices ? attempt.fileIndices[slot] : slot;
-    const file = order && orderFiles(order)[index];
+    const files = order ? orderFiles(order) : [];
+    const file = files[index];
     if (!file?.path || order?.printAttempt?.id !== id || order.shopId !== attempt.shopId || order.status !== "queued") {
       throw new RequestError(404, "Print file expired or unavailable.");
     }
-    return layoutPdfResponse(await makeLaidOutDocument(file, attempt.shopId, layout, false, index));
+    return layoutPdfResponse(await makeLaidOutDocument(files, attempt.shopId, layout, false, index));
   } catch (error) { return apiError(error); }
 }

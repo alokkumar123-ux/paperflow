@@ -14,7 +14,19 @@ export interface PageEdit {
   frame?: PageRect;
   rotation?: number; // Clockwise degrees from the visible source orientation.
   removed?: true;
+  copies?: PageCopy[];
 }
+
+export interface PageCopy {
+  file: number;
+  page: number;
+  crop: PageRect;
+  frame: PageRect;
+  rotation?: number;
+}
+
+export const maxPageCopies = 1000;
+
 type Trims = { left: number; top: number; right: number; bottom: number };
 
 export interface PrintLayout {
@@ -44,6 +56,20 @@ function parseRect(input: unknown): PageRect | null {
   return { x, y, width, height };
 }
 
+function validRotation(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= -180 && value < 180;
+}
+
+function parseCopy(input: unknown): PageCopy | null {
+  if (!record(input)) return null;
+  const { file, page, rotation } = input;
+  const crop = parseRect(input.crop), frame = parseRect(input.frame);
+  if (!crop || !frame || typeof file !== "number" || !Number.isInteger(file) || file < 0 || file >= maxFiles ||
+      typeof page !== "number" || !Number.isInteger(page) || page < 1 || page > 999_999_999 ||
+      (rotation !== undefined && !validRotation(rotation))) return null;
+  return { file, page, crop, frame, ...(rotation && { rotation }) };
+}
+
 export function parsePrintLayout(input: unknown): PrintLayout | null {
   if (!record(input)) return null;
   const { paper, orientation, scale, trim, edits } = input;
@@ -63,7 +89,7 @@ export function parsePrintLayout(input: unknown): PrintLayout | null {
   if (edits === undefined) return layout;
   if (!record(edits)) return null;
   const fileEdits: NonNullable<PrintLayout["edits"]> = {};
-  let total = 0;
+  let total = 0, totalCopies = 0;
   for (const [index, pages] of Object.entries(edits)) {
     if (!/^(0|[1-9]\d*)$/.test(index) || Number(index) >= maxFiles || !record(pages)) return null;
     const pageEdits: Record<number, PageEdit> = {};
@@ -72,10 +98,22 @@ export function parsePrintLayout(input: unknown): PrintLayout | null {
       const crop = parseRect(edit.crop), frame = parseRect(edit.frame);
       const removed = edit.removed === true;
       const rotation = edit.rotation;
-      if (rotation !== undefined && (typeof rotation !== "number" || !Number.isInteger(rotation) || rotation < -180 || rotation >= 180)) return null;
+      if (rotation !== undefined && !validRotation(rotation)) return null;
+      const copies: PageCopy[] = [];
+      if (edit.copies !== undefined) {
+        if (!Array.isArray(edit.copies) || (totalCopies += edit.copies.length) > maxPageCopies) return null;
+        for (const entry of edit.copies) {
+          const copy = parseCopy(entry);
+          if (!copy) return null;
+          copies.push(copy);
+        }
+      }
       if ((edit.crop !== undefined && !crop) || (edit.frame !== undefined && !frame) ||
-          (edit.removed !== undefined && !removed) || (!crop && !frame && !removed && !rotation)) return null;
-      pageEdits[Number(number)] = { ...(crop && { crop }), ...(frame && { frame }), ...(rotation && { rotation }), ...(removed && { removed: true }) };
+          (edit.removed !== undefined && !removed) || (!crop && !frame && !removed && !rotation && !copies.length)) return null;
+      pageEdits[Number(number)] = {
+        ...(crop && { crop }), ...(frame && { frame }), ...(rotation && { rotation }),
+        ...(removed && { removed: true }), ...(copies.length && { copies }),
+      };
     }
     fileEdits[Number(index)] = pageEdits;
   }
