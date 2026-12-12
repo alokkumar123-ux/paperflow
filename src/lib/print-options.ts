@@ -3,6 +3,10 @@ export interface PrintOptions {
   colorType: "grayscale" | "color";
   duplex: "one-sided" | "long-edge";
   jobName: string;
+  size?: { width: number; height: number };
+  units?: "mm";
+  orientation?: "portrait" | "landscape";
+  scaleContent?: boolean;
 }
 
 export interface PrintDocument {

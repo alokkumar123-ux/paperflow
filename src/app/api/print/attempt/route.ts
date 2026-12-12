@@ -1,16 +1,19 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { FieldValue } from "firebase-admin/firestore";
 import { collections } from "@/lib/collections";
 import { adminDb } from "@/lib/firebase-admin";
 import { orderFiles, signedFile } from "@/lib/order-files";
 import { apiError, RequestError, requireOrder } from "@/lib/server-access";
 import type { PrintDocument, PrintOptions } from "@/lib/print-options";
+import { layoutPrintOptions, parsePrintLayout } from "@/lib/print-layout";
 
 const duration = 5 * 60_000;
 
 export async function POST(request: Request) {
   try {
-    const { orderId, printer, confirmRetry } = await request.json();
+    const { orderId, printer, confirmRetry, layout: input } = await request.json();
+    const layout = input == null ? null : parsePrintLayout(input);
+    if (input != null && !layout) throw new RequestError(400, "Check the paper size and trim percentages.");
     const { ref, order, user } = await requireOrder(request, orderId);
     if (typeof printer !== "string" || !printer.trim() || printer.length > 255) {
       throw new RequestError(400, "Choose an installed printer.");
@@ -24,6 +27,7 @@ export async function POST(request: Request) {
       colorType: order.color === "color" ? "color" : "grayscale",
       duplex: order.sides === "duplex" ? "long-edge" : "one-sided",
       jobName: `PaperFlow ${String(order.ticketNumber).slice(0, 50)} ${id.slice(0, 8)}`,
+      ...(layout ? layoutPrintOptions(layout) : {}),
     };
     if (!Number.isInteger(options.copies) || options.copies < 1 || options.copies > 100) {
       throw new RequestError(409, "This order has an invalid copy count.");
@@ -32,11 +36,19 @@ export async function POST(request: Request) {
     if (!files.length || files.some((file) => !file.format || !file.path)) {
       throw new RequestError(409, "This order contains a file that needs to be uploaded as PDF, PNG or JPEG.");
     }
-    const data = await Promise.all(files.map(async (file): Promise<PrintDocument> => ({
-      type: "pixel", format: file.format!, flavor: "file",
-      data: await signedFile(file.path, order.shopId, expiresAt),
-      ...(file.format === "pdf" && file.pageRange ? { options: { pageRanges: file.pageRange } } : {}),
-    })));
+    const layoutToken = layout ? randomBytes(32).toString("hex") : null;
+    const data = await Promise.all(files.map(async (file, index): Promise<PrintDocument> => {
+      if (layoutToken) {
+        const url = new URL("/api/print/layout", request.url);
+        url.search = new URLSearchParams({ attempt: id, token: layoutToken, file: String(index) }).toString();
+        return { type: "pixel", format: "pdf", flavor: "file", data: url.href };
+      }
+      return {
+        type: "pixel", format: file.format!, flavor: "file",
+        data: await signedFile(file.path, order.shopId, expiresAt),
+        ...(file.format === "pdf" && file.pageRange ? { options: { pageRanges: file.pageRange } } : {}),
+      };
+    }));
 
     await adminDb.runTransaction(async (tx) => {
       const current = (await tx.get(ref)).data();
@@ -49,6 +61,7 @@ export async function POST(request: Request) {
       }
       tx.create(attemptRef, {
         orderId, uid: user.uid, shopId: order.shopId, printer, options, data,
+        ...(layout ? { layout, layoutToken } : {}),
         signed: 0, state: "active", expiresAt: new Date(expiresAt), createdAt: FieldValue.serverTimestamp(),
       });
       tx.update(ref, { printAttempt: { id, state: "active", expiresAt }, updatedAt: FieldValue.serverTimestamp() });
@@ -76,7 +89,8 @@ export async function PATCH(request: Request) {
       if (submitted > job.signed || submitted > job.data.length) throw new RequestError(400, "Invalid print result.");
       const state = acknowledgement === "sent" && submitted === job.data.length ? "sent" :
         job.signed > 0 ? "unknown" : "failed";
-      tx.update(attempt, { state, submitted, finishedAt: FieldValue.serverTimestamp(), data: FieldValue.delete() });
+      tx.update(attempt, { state, submitted, finishedAt: FieldValue.serverTimestamp(),
+        data: FieldValue.delete(), layoutToken: FieldValue.delete() });
       tx.update(ref, {
         printAttempt: { id: attemptId, state, submitted, expiresAt: current.printAttempt.expiresAt },
         ...(state === "sent" ? { status: "printing" } : {}), updatedAt: FieldValue.serverTimestamp(),

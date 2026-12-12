@@ -8,6 +8,8 @@ import { auth, db } from "@/lib/firebase";
 import { onAuthStateChanged, signOut, type User as FirebaseUser } from "firebase/auth";
 import { collections } from "@/lib/collections";
 import { authFetch, authPost } from "@/lib/auth-fetch";
+import PrintLayoutDialog from "@/components/PrintLayoutDialog";
+import type { PrintLayout } from "@/lib/print-layout";
 import { connectPrinter, inspectPrinter, sendPrintDocuments, sendTestPage } from "@/lib/qz-client";
 import {
   collection,
@@ -99,6 +101,7 @@ export default function DashboardShopPage({
   const [accessError, setAccessError] = useState("");
   const [notice, setNotice] = useState("");
   const [showPrinterModal, setShowPrinterModal] = useState(false);
+  const [printPreview, setPrintPreview] = useState<{ orderId: string; index: number } | null>(null);
   const [selectedPrinterInput, setSelectedPrinterInput] = useState("");
   const [activePrinter, setActivePrinter] = useState("");
   const [printers, setPrinters] = useState<string[]>([]);
@@ -319,7 +322,7 @@ export default function DashboardShopPage({
     }
   }
 
-  const handleStartPrinting = async (order: Order) => {
+  const handleStartPrinting = async (order: Order, layout?: PrintLayout) => {
     if (printBusy.current) return;
     if (!activePrinter) {
       setShowPrinterModal(true);
@@ -347,7 +350,7 @@ export default function DashboardShopPage({
       const qz = await connectPrinter(shopId);
       await inspectPrinter(qz, activePrinter);
       const job = await (await authPost("/api/print/attempt", {
-        orderId: order.id, printer: activePrinter, confirmRetry: retry,
+        orderId: order.id, printer: activePrinter, confirmRetry: retry, layout,
       })).json();
       attemptId = job.id;
       await sendPrintDocuments(qz, activePrinter, job, (count) => { submitted = count; });
@@ -368,6 +371,8 @@ export default function DashboardShopPage({
       setCheckingPrinterForOrderId(null);
     }
   };
+
+  const layoutOrder = orders.find((order) => order.id === printPreview?.orderId && order.status === "queued");
 
   const filteredOrders = orders.filter((o) => {
     if (statusFilter === "all") return true;
@@ -718,15 +723,18 @@ export default function DashboardShopPage({
                                     Download
                                   </a>
                                 ) : null}
+                                {order.status === "queued" && fileItem.path && (
                                 <button
                                   type="button"
-                                  onClick={() => handleStartPrinting(order)}
+                                  onClick={() => setPrintPreview({ orderId: order.id, index: fIdx })}
+                                  disabled={checkingPrinterForOrderId !== null || setupBusy}
                                   className="text-[#e75325] hover:text-[#d9481c] font-bold font-mono shrink-0 flex items-center gap-0.5 bg-white border border-[#191919] px-2 py-0.5 rounded shadow-[1px_1px_0px_#191919] cursor-pointer"
-                                  title="Silent Print Document"
+                                  title="Preview print layout for this file"
                                 >
                                   <Printer className="w-3 h-3 text-[#e75325]" />
-                                  Print
+                                  Preview
                                 </button>
+                                )}
                               </div>
                             </div>
                             {fileItem.pageRange && fileItem.totalPages && fileItem.totalPages > 1 ? (
@@ -830,7 +838,17 @@ export default function DashboardShopPage({
 
                     <div className="flex-1 flex justify-end">
                       {order.status === "queued" && (
+                        <div className="flex w-full gap-2">
                         <button
+                          type="button"
+                          onClick={() => setPrintPreview({ orderId: order.id, index: 0 })}
+                          disabled={checkingPrinterForOrderId !== null || setupBusy || updatingOrderId === order.id}
+                          className="rounded-lg border-2 border-[#191919] bg-white px-3 py-2 text-xs font-bold hover:bg-neutral-100 disabled:opacity-50"
+                        >
+                          Layout
+                        </button>
+                        <button
+                          type="button"
                           onClick={() => handleStartPrinting(order)}
                           disabled={checkingPrinterForOrderId !== null || setupBusy || updatingOrderId === order.id}
                           className="w-full bg-[#191919] hover:bg-neutral-800 text-white px-3 py-2 rounded-lg text-xs font-bold border-2 border-[#191919] shadow-[2px_2px_0px_#191919] transition flex items-center justify-center gap-1.5 hover:translate-x-0.5 hover:translate-y-0.5 disabled:opacity-75 cursor-pointer"
@@ -845,6 +863,7 @@ export default function DashboardShopPage({
                             </>
                           )}
                         </button>
+                        </div>
                       )}
 
                       {(order.status === "printing" || (order.status === "queued" && (order.printAttempt?.state === "unknown" ||
@@ -911,6 +930,25 @@ export default function DashboardShopPage({
         )}
       </main>
 
+
+      {layoutOrder && printPreview && (
+        <PrintLayoutDialog
+          orderId={layoutOrder.id}
+          ticketNumber={layoutOrder.ticketNumber}
+          files={layoutOrder.files?.length ? layoutOrder.files.map((file) => file.name) : [layoutOrder.fileName]}
+          initialIndex={printPreview.index}
+          jobSummary={[
+            layoutOrder.copies + (layoutOrder.copies === 1 ? " copy" : " copies"),
+            layoutOrder.color === "bw" ? "B&W" : "Color",
+            layoutOrder.sides === "duplex" ? "Double-sided" : "Single-sided",
+          ].join(" · ")}
+          onClose={() => setPrintPreview(null)}
+          onPrint={(layout) => {
+            setPrintPreview(null);
+            void handleStartPrinting(layoutOrder, layout);
+          }}
+        />
+      )}
       {showPrinterModal && (
         <div className="fixed inset-0 z-50 grid place-items-center bg-black/60 p-4">
           <section role="dialog" aria-modal="true" aria-labelledby="printer-setup-title" className="w-full max-w-md space-y-4 rounded-2xl border-2 border-black bg-white p-6 shadow-[6px_6px_0px_#191919]">

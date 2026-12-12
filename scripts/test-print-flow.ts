@@ -180,5 +180,71 @@ await result(await ready.POST(request(ownerToken, { orderId })));
 await result(await cleanup.POST(request(ownerToken, { orderId })));
 assert.equal((await getDoc(doc(buyerClient.db, collections.orders, orderId))).get("status"), "completed");
 assert.equal((await adminStorage.bucket().file(path).exists())[0], false);
-console.log("PaperFlow emulator smoke test passed: roles, uploads, order pricing, settings, signed print, readiness and cleanup.");
+
+const layoutRoute = await import("../src/app/api/print/layout/route");
+const { initialPrintLayout, parsePrintLayout, layoutPrintOptions } = await import("../src/lib/print-layout");
+const { renderPrintLayout } = await import("../src/lib/laid-out-document");
+const layout = { ...initialPrintLayout, orientation: "landscape" as const,
+  trim: { ...initialPrintLayout.trim, right: 35 } };
+assert.equal(parsePrintLayout({ ...layout, trim: { ...layout.trim, left: 70 } }), null);
+const sourceWithRotation = await PDFDocument.create();
+const sourcePage = sourceWithRotation.addPage([500, 720]);
+const { degrees, decodePDFRawStream, PDFRawStream } = await import("pdf-lib");
+sourcePage.setRotation(degrees(90));
+sourcePage.drawRectangle({ x: 25, y: 30, width: 200, height: 400 });
+const rotated = await PDFDocument.load(await renderPrintLayout(
+  await sourceWithRotation.save(), "pdf", "1", initialPrintLayout,
+));
+const contents = rotated.getPage(0).node.Contents();
+const streamRef = contents && "get" in contents ? contents.get(0) : contents;
+const stream = rotated.context.lookup(streamRef);
+assert.ok(stream instanceof PDFRawStream);
+const draw = new TextDecoder().decode(decodePDFRawStream(stream).decode());
+const [translate, rotate, rescale] = draw.split("\n").filter((line) => line.endsWith(" cm"))
+  .map((line) => line.split(" ").slice(0, 6).map(Number));
+assert.equal(rotate[1], -1);
+assert.equal(rotate[2], 1);
+const sheet = rotated.getPage(0).getSize();
+const renderedWidth = 720 * rescale[0];
+const renderedHeight = 500 * rescale[3];
+assert.ok(Math.abs(translate[4] + renderedWidth / 2 - sheet.width / 2) < 0.001);
+assert.ok(Math.abs(translate[5] - renderedHeight / 2 - sheet.height / 2) < 0.001);
+const layoutSubmission = crypto.randomUUID();
+const layoutPath = `${uploadRoot}/${shopId}/${buyer.uid}/${layoutSubmission}/layout.pdf`;
+await uploadBytes(ref(buyerClient.storage, layoutPath), content, { contentType: "application/pdf" });
+const { orderId: layoutOrderId } = await result(await create.POST(request(buyerToken, {
+  ...input, submissionId: layoutSubmission, files: [{ name: "layout.pdf", path: layoutPath, pageRange: "1, 3" }],
+})));
+await result(await layoutRoute.POST(request(strangerToken, { orderId: layoutOrderId, index: 0, layout })), 403);
+const layoutPreview = await layoutRoute.POST(request(ownerToken, { orderId: layoutOrderId, index: 0, layout }));
+assert.equal(layoutPreview.status, 200);
+const previewPdf = await PDFDocument.load(await layoutPreview.arrayBuffer());
+assert.equal(previewPdf.getPageCount(), 1);
+assert.equal(Math.round(previewPdf.getPage(0).getWidth()), 842);
+const layoutJob = await result(await print.POST(request(ownerToken, { orderId: layoutOrderId, printer, layout })));
+assert.deepEqual(
+  { size: layoutJob.options.size, units: layoutJob.options.units,
+    orientation: layoutJob.options.orientation, scaleContent: layoutJob.options.scaleContent },
+  layoutPrintOptions(layout),
+);
+assert.equal(layoutJob.data[0].options, undefined);
+const layoutUrl = new URL(layoutJob.data[0].data);
+await result(await layoutRoute.GET(new Request(layoutUrl)), 404);
+const layoutPayload = JSON.stringify({ call: "print", params: {
+  printer: { name: printer }, options: { ...qzDefaults, ...layoutJob.options }, data: layoutJob.data,
+}, timestamp: Date.now() });
+const layoutSignature = await sign.POST(request(ownerToken, { shopId, payload: layoutPayload, attemptId: layoutJob.id }));
+assert.equal(layoutSignature.status, 200);
+const prepared = await layoutRoute.GET(new Request(layoutUrl));
+assert.equal(prepared.status, 200);
+const preparedPdf = await PDFDocument.load(await prepared.arrayBuffer());
+assert.equal(preparedPdf.getPageCount(), 2);
+assert.equal(Math.round(preparedPdf.getPage(0).getWidth()), 842);
+const [originalFile] = await adminStorage.bucket().file(layoutPath).download();
+assert.equal((await PDFDocument.load(originalFile)).getPageCount(), 3);
+await result(await print.PATCH(request(ownerToken, {
+  orderId: layoutOrderId, attemptId: layoutJob.id, submitted: 1, acknowledgement: "sent",
+}, "PATCH")));
+await result(await layoutRoute.GET(new Request(layoutUrl)), 404);
+console.log("PaperFlow emulator smoke test passed: roles, uploads, order pricing, settings, signed print, centred layouts, readiness and cleanup.");
 process.exit(0);
