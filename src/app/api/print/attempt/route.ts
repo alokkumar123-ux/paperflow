@@ -13,7 +13,7 @@ export async function POST(request: Request) {
   try {
     const { orderId, printer, confirmRetry, layout: input } = await request.json();
     const layout = input == null ? null : parsePrintLayout(input);
-    if (input != null && !layout) throw new RequestError(400, "Check the paper size and trim percentages.");
+    if (input != null && !layout) throw new RequestError(400, "Check the paper size and page layout.");
     const { ref, order, user } = await requireOrder(request, orderId);
     if (typeof printer !== "string" || !printer.trim() || printer.length > 255) {
       throw new RequestError(400, "Choose an installed printer.");

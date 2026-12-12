@@ -1,32 +1,93 @@
+
+import { maxFiles } from "@/lib/collections";
+
 export const paperSizes = {
   A4: { width: 210, height: 297 },
   A5: { width: 148, height: 210 },
   Letter: { width: 215.9, height: 279.4 },
 } as const;
 
+// Coordinates are fractions measured from the top-left of the visible source or printable area.
+export interface PageRect { x: number; y: number; width: number; height: number }
+export interface PageEdit { crop?: PageRect; frame?: PageRect }
+type Trims = { left: number; top: number; right: number; bottom: number };
+
 export interface PrintLayout {
   paper: keyof typeof paperSizes;
   orientation: "portrait" | "landscape";
   scale: "fit" | "actual";
-  trim: { left: number; top: number; right: number; bottom: number };
+  trim?: Trims;
+  edits?: Record<number, Record<number, PageEdit>>;
 }
 
-export const initialPrintLayout: PrintLayout = {
-  paper: "A4", orientation: "portrait", scale: "fit",
-  trim: { left: 0, top: 0, right: 0, bottom: 0 },
-};
+export const initialPrintLayout: PrintLayout = { paper: "A4", orientation: "portrait", scale: "fit" };
+export const fullPage: PageRect = { x: 0, y: 0, width: 1, height: 1 };
+export const minPageRectSize = 0.02;
+export const margin = 8 * 72 / 25.4;
+
+function record(input: unknown): input is Record<string, unknown> {
+  return !!input && typeof input === "object" && !Array.isArray(input);
+}
+
+function parseRect(input: unknown): PageRect | null {
+  if (!record(input)) return null;
+  const { x, y, width, height } = input;
+  if (typeof x !== "number" || typeof y !== "number" || typeof width !== "number" || typeof height !== "number" ||
+      ![x, y, width, height].every(Number.isFinite) || x < 0 || y < 0 ||
+      width <= 0 || height <= 0 ||
+      x + width > 1 + 1e-8 || y + height > 1 + 1e-8) return null;
+  return { x, y, width, height };
+}
 
 export function parsePrintLayout(input: unknown): PrintLayout | null {
-  if (!input || typeof input !== "object") return null;
-  const { paper, orientation, scale, trim } = input as Partial<PrintLayout>;
+  if (!record(input)) return null;
+  const { paper, orientation, scale, trim, edits } = input;
   if (paper !== "A4" && paper !== "A5" && paper !== "Letter") return null;
   if (orientation !== "portrait" && orientation !== "landscape") return null;
   if (scale !== "fit" && scale !== "actual") return null;
-  if (!trim || typeof trim !== "object") return null;
-  const { left, top, right, bottom } = trim;
-  if (![left, top, right, bottom].every((edge) => Number.isInteger(edge) && edge >= 0 && edge <= 80) ||
-      left + right > 90 || top + bottom > 90) return null;
-  return { paper, orientation, scale, trim: { left, top, right, bottom } };
+  const layout: PrintLayout = { paper, orientation, scale };
+  // Active print attempts created before the visual editor can still use their saved trim.
+  if (trim !== undefined) {
+    if (!record(trim)) return null;
+    const { left, top, right, bottom } = trim;
+    if (typeof left !== "number" || typeof top !== "number" || typeof right !== "number" || typeof bottom !== "number" ||
+        ![left, top, right, bottom].every((edge) => Number.isInteger(edge) && edge >= 0 && edge <= 80) ||
+        left + right > 90 || top + bottom > 90) return null;
+    layout.trim = { left, top, right, bottom };
+  }
+  if (edits === undefined) return layout;
+  if (!record(edits)) return null;
+  const fileEdits: NonNullable<PrintLayout["edits"]> = {};
+  let total = 0;
+  for (const [index, pages] of Object.entries(edits)) {
+    if (!/^(0|[1-9]\d*)$/.test(index) || Number(index) >= maxFiles || !record(pages)) return null;
+    const pageEdits: Record<number, PageEdit> = {};
+    for (const [number, edit] of Object.entries(pages)) {
+      if (++total > 1000 || !/^[1-9]\d{0,8}$/.test(number) || !record(edit)) return null;
+      const crop = parseRect(edit.crop), frame = parseRect(edit.frame);
+      if ((edit.crop !== undefined && !crop) || (edit.frame !== undefined && !frame) || (!crop && !frame)) return null;
+      pageEdits[Number(number)] = { ...(crop && { crop }), ...(frame && { frame }) };
+    }
+    fileEdits[Number(index)] = pageEdits;
+  }
+  layout.edits = fileEdits;
+  return layout;
+}
+
+export function paperGeometry(layout: PrintLayout) {
+  const paper = paperSizes[layout.paper];
+  const [width, height] = layout.orientation === "landscape" ? [paper.height, paper.width] : [paper.width, paper.height];
+  return { width: width * 72 / 25.4, height: height * 72 / 25.4 };
+}
+
+export function centredFrame(sourceWidth: number, sourceHeight: number, layout: PrintLayout): PageRect | null {
+  const paper = paperGeometry(layout);
+  const usableWidth = paper.width - 2 * margin, usableHeight = paper.height - 2 * margin;
+  const fit = Math.min(usableWidth / sourceWidth, usableHeight / sourceHeight);
+  if (layout.scale === "actual" && fit < 1 - 1e-8) return null;
+  const ratio = layout.scale === "fit" ? fit : 1;
+  const width = sourceWidth * ratio / usableWidth, height = sourceHeight * ratio / usableHeight;
+  return { x: (1 - width) / 2, y: (1 - height) / 2, width, height };
 }
 
 export function layoutPrintOptions(layout: PrintLayout) {

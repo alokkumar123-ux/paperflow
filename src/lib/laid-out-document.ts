@@ -1,42 +1,40 @@
+import { Readable } from "node:stream";
 import { PDFDocument, clip, degrees, endPath, popGraphicsState, pushGraphicsState, rectangle, type PDFPage } from "pdf-lib";
 import { maxFileBytes } from "@/lib/collections";
 import { orderFiles, shopObject } from "@/lib/order-files";
-import { paperSizes, type PrintLayout } from "@/lib/print-layout";
+import { centredFrame, fullPage, margin, paperGeometry, type PageRect, type PrintLayout } from "@/lib/print-layout";
 import { RequestError } from "@/lib/server-access";
 import { getSelectedPageNumbers } from "@/lib/utils";
 
 type OrderFile = ReturnType<typeof orderFiles>[number];
 type Box = { x: number; y: number; width: number; height: number };
-const pointsPerMillimetre = 72 / 25.4;
-const margin = 8 * pointsPerMillimetre;
-
-function centred(sourceWidth: number, sourceHeight: number, target: PDFPage, scale: PrintLayout["scale"]) {
-  const { width: paperWidth, height: paperHeight } = target.getSize();
-  const fit = Math.min((paperWidth - 2 * margin) / sourceWidth, (paperHeight - 2 * margin) / sourceHeight);
-  if (scale === "actual" && fit < 0.999) {
-    throw new RequestError(422, "Actual size would clip this page. Choose Fit to paper or a larger sheet.");
-  }
-  const ratio = scale === "fit" ? fit : 1;
-  const width = sourceWidth * ratio, height = sourceHeight * ratio;
-  return { width, height, x: (paperWidth - width) / 2, y: (paperHeight - height) / 2 };
+function placedOnSheet(sourceWidth: number, sourceHeight: number, sheet: PDFPage, layout: PrintLayout, custom?: PageRect) {
+  const frame = custom ?? centredFrame(sourceWidth, sourceHeight, layout);
+  if (!frame) throw new RequestError(422, "Actual size would clip this page. Choose Fit and center or a larger sheet.");
+  const width = sheet.getWidth() - 2 * margin, height = sheet.getHeight() - 2 * margin;
+  return {
+    x: margin + frame.x * width, y: margin + (1 - frame.y - frame.height) * height,
+    width: frame.width * width, height: frame.height * height,
+  };
 }
 
-function cropBox(box: Box, trim: PrintLayout["trim"], rotation: number) {
-  let { left, top, right, bottom } = trim;
+function cropBox(box: Box, region: PageRect, rotation: number) {
+  let { x: left, y: top } = region;
+  let right = 1 - left - region.width, bottom = 1 - top - region.height;
   switch (rotation) {
     case 90: [left, top, right, bottom] = [top, right, bottom, left]; break;
     case 180: [left, top, right, bottom] = [right, bottom, left, top]; break;
     case 270: [left, top, right, bottom] = [bottom, left, top, right]; break;
   }
   return {
-    left: box.x + box.width * left / 100,
-    bottom: box.y + box.height * bottom / 100,
-    right: box.x + box.width * (1 - right / 100),
-    top: box.y + box.height * (1 - top / 100),
+    left: box.x + box.width * left,
+    bottom: box.y + box.height * bottom,
+    right: box.x + box.width * (1 - right),
+    top: box.y + box.height * (1 - top),
   };
 }
 
-export async function makeLaidOutDocument(file: OrderFile, shopId: string, layout: PrintLayout, preview = false) {
+async function checkedSource(file: OrderFile, shopId: string) {
   if (!file.path || !file.format) throw new RequestError(422, "Choose a PDF, PNG, or JPEG for print layout.");
   if ((file.size ?? 0) > maxFileBytes) throw new RequestError(422, "Print layout supports files up to 20 MB.");
   const original = shopObject(file.path, shopId);
@@ -45,17 +43,38 @@ export async function makeLaidOutDocument(file: OrderFile, shopId: string, layou
   if (!Number.isFinite(size) || size < 1 || size > maxFileBytes) {
     throw new RequestError(422, "Print layout supports files up to 20 MB.");
   }
+  return { original, format: file.format };
+}
+
+export async function layoutSourceResponse(file: OrderFile, shopId: string) {
+  const { original, format } = await checkedSource(file, shopId);
+  const stream = Readable.toWeb(original.createReadStream()) as ReadableStream<Uint8Array>;
+  return new Response(stream, {
+    headers: {
+      "Content-Type": format === "pdf" ? "application/pdf" : "application/octet-stream",
+      "Cache-Control": "private, no-store",
+      "X-PaperFlow-Page-Range": encodeURIComponent(file.pageRange),
+    },
+  });
+}
+
+export async function makeLaidOutDocument(file: OrderFile, shopId: string, layout: PrintLayout, preview = false, index = 0) {
+  const { original, format } = await checkedSource(file, shopId);
   const [bytes] = await original.download();
-  return renderPrintLayout(bytes, file.format, file.pageRange, layout, preview);
+  return renderPrintLayout(bytes, format, file.pageRange, layout, preview, index);
 }
 
 export async function renderPrintLayout(
-  bytes: Uint8Array, format: "pdf" | "image", pageRange: string, layout: PrintLayout, preview = false,
+  bytes: Uint8Array, format: "pdf" | "image", pageRange: string, layout: PrintLayout, preview = false, index = 0,
 ) {
   const output = await PDFDocument.create();
-  const paper = paperSizes[layout.paper];
-  const width = paper.width * pointsPerMillimetre, height = paper.height * pointsPerMillimetre;
-  const addSheet = () => output.addPage(layout.orientation === "landscape" ? [height, width] : [width, height]);
+  const { width, height } = paperGeometry(layout);
+  const addSheet = () => output.addPage([width, height]);
+  const edits = layout.edits?.[index];
+  const trim = layout.trim;
+  const baseCrop = trim
+    ? { x: trim.left / 100, y: trim.top / 100, width: (100 - trim.left - trim.right) / 100, height: (100 - trim.top - trim.bottom) / 100 }
+    : fullPage;
 
   if (format === "pdf") {
     let source: PDFDocument;
@@ -81,9 +100,11 @@ export async function renderPrintLayout(
         width: Math.min(visible.x + visible.width, media.x + media.width) - x,
         height: Math.min(visible.y + visible.height, media.y + media.height) - y };
       if (box.width <= 0 || box.height <= 0) throw new RequestError(422, "This PDF has an invalid page boundary.");
-      const embedded = await output.embedPage(page, cropBox(box, layout.trim, rotation));
+      const edit = edits?.[number];
+      const embedded = await output.embedPage(page, cropBox(box, edit?.crop ?? baseCrop, rotation));
       const sideways = rotation === 90 || rotation === 270;
-      const placement = centred(sideways ? embedded.height : embedded.width, sideways ? embedded.width : embedded.height, sheet, layout.scale);
+      const placement = placedOnSheet(sideways ? embedded.height : embedded.width,
+        sideways ? embedded.width : embedded.height, sheet, layout, edit?.frame);
       sheet.drawPage(embedded, {
         x: placement.x + (rotation === 180 || rotation === 270 ? placement.width : 0),
         y: placement.y + (rotation === 90 || rotation === 180 ? placement.height : 0),
@@ -102,13 +123,14 @@ export async function renderPrintLayout(
     const sheet = addSheet();
     // Use 300 pixels per inch when an image is printed at actual size.
     const pointsPerPixel = 72 / 300;
-    const crop = cropBox({ x: 0, y: 0, width: image.width, height: image.height }, layout.trim, 0);
+    const edit = edits?.[1];
+    const crop = cropBox({ x: 0, y: 0, width: image.width, height: image.height }, edit?.crop ?? baseCrop, 0);
     const sourceWidth = crop.right - crop.left, sourceHeight = crop.top - crop.bottom;
-    const placed = centred(sourceWidth * pointsPerPixel, sourceHeight * pointsPerPixel, sheet, layout.scale);
-    const scale = placed.width / sourceWidth;
+    const placed = placedOnSheet(sourceWidth * pointsPerPixel, sourceHeight * pointsPerPixel, sheet, layout, edit?.frame);
+    const scaleX = placed.width / sourceWidth, scaleY = placed.height / sourceHeight;
     sheet.pushOperators(pushGraphicsState(), rectangle(placed.x, placed.y, placed.width, placed.height), clip(), endPath());
-    sheet.drawImage(image, { x: placed.x - crop.left * scale, y: placed.y - crop.bottom * scale,
-      width: image.width * scale, height: image.height * scale });
+    sheet.drawImage(image, { x: placed.x - crop.left * scaleX, y: placed.y - crop.bottom * scaleY,
+      width: image.width * scaleX, height: image.height * scaleY });
     sheet.pushOperators(popGraphicsState());
   }
 

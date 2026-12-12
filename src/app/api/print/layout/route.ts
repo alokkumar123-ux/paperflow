@@ -1,19 +1,20 @@
 import { adminDb } from "@/lib/firebase-admin";
 import { collections } from "@/lib/collections";
-import { layoutPdfResponse, makeLaidOutDocument } from "@/lib/laid-out-document";
+import { layoutPdfResponse, layoutSourceResponse, makeLaidOutDocument } from "@/lib/laid-out-document";
 import { orderFiles } from "@/lib/order-files";
 import { parsePrintLayout } from "@/lib/print-layout";
 import { apiError, RequestError, requireOrder } from "@/lib/server-access";
 
 export async function POST(request: Request) {
   try {
-    const { orderId, index, layout: input } = await request.json();
-    const layout = parsePrintLayout(input);
-    if (!layout) throw new RequestError(400, "Check the paper size and trim percentages.");
+    const { orderId, index, mode, layout: input } = await request.json();
     const { order } = await requireOrder(request, orderId);
     const file = Number.isInteger(index) ? orderFiles(order)[index] : undefined;
     if (!file?.path || order.status === "completed") throw new RequestError(404, "File is unavailable.");
-    return layoutPdfResponse(await makeLaidOutDocument(file, order.shopId, layout, true));
+    if (mode === "source") return await layoutSourceResponse(file, order.shopId);
+    const layout = parsePrintLayout(input);
+    if (!layout) throw new RequestError(400, "Check the paper size and page layout.");
+    return layoutPdfResponse(await makeLaidOutDocument(file, order.shopId, layout, true, index));
   } catch (error) { return apiError(error); }
 }
 
@@ -38,6 +39,6 @@ export async function GET(request: Request) {
     if (!file?.path || order?.printAttempt?.id !== id || order.shopId !== attempt.shopId || order.status !== "queued") {
       throw new RequestError(404, "Print file expired or unavailable.");
     }
-    return layoutPdfResponse(await makeLaidOutDocument(file, attempt.shopId, layout));
+    return layoutPdfResponse(await makeLaidOutDocument(file, attempt.shopId, layout, false, index));
   } catch (error) { return apiError(error); }
 }

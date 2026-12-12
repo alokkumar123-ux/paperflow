@@ -74,7 +74,9 @@ await assert.rejects(setDoc(doc(ownerClient.db, collections.admins, owner.uid), 
 await result(await admin.POST(request(strangerToken, { shopId, action: "block" })), 403);
 
 const pdf = await PDFDocument.create();
-for (let page = 0; page < 3; page++) pdf.addPage();
+for (let page = 0; page < 3; page++) {
+  pdf.addPage().drawRectangle({ x: 20 + page * 10, y: 30, width: 200, height: 400 });
+}
 const content = await pdf.save();
 const path = `${uploadRoot}/${shopId}/${buyer.uid}/${id}/sample.pdf`;
 await assert.rejects(uploadBytes(ref(strangerClient.storage, path), content, { contentType: "application/pdf" }));
@@ -182,11 +184,15 @@ assert.equal((await getDoc(doc(buyerClient.db, collections.orders, orderId))).ge
 assert.equal((await adminStorage.bucket().file(path).exists())[0], false);
 
 const layoutRoute = await import("../src/app/api/print/layout/route");
-const { initialPrintLayout, parsePrintLayout, layoutPrintOptions } = await import("../src/lib/print-layout");
+const { margin, initialPrintLayout, parsePrintLayout, layoutPrintOptions } = await import("../src/lib/print-layout");
 const { renderPrintLayout } = await import("../src/lib/laid-out-document");
-const layout = { ...initialPrintLayout, orientation: "landscape" as const,
-  trim: { ...initialPrintLayout.trim, right: 35 } };
-assert.equal(parsePrintLayout({ ...layout, trim: { ...layout.trim, left: 70 } }), null);
+const crop = { x: 0.1, y: 0.2, width: 0.5, height: 0.6 };
+const frame = { x: 0.12, y: 0.25, width: 0.7, height: 0.3 };
+const orientation = "landscape" as const;
+const layout = { ...initialPrintLayout, orientation, edits: { 0: { 3: { crop, frame } } } };
+assert.deepEqual(parsePrintLayout(layout), layout);
+assert.equal(parsePrintLayout({ ...layout, edits: { 0: { 3: { frame: { ...frame, x: 0.6 } } } } }), null);
+assert.equal(parsePrintLayout({ ...layout, trim: { left: 70, top: 0, right: 35, bottom: 0 } }), null);
 const sourceWithRotation = await PDFDocument.create();
 const sourcePage = sourceWithRotation.addPage([500, 720]);
 const { degrees, decodePDFRawStream, PDFRawStream } = await import("pdf-lib");
@@ -195,13 +201,16 @@ sourcePage.drawRectangle({ x: 25, y: 30, width: 200, height: 400 });
 const rotated = await PDFDocument.load(await renderPrintLayout(
   await sourceWithRotation.save(), "pdf", "1", initialPrintLayout,
 ));
-const contents = rotated.getPage(0).node.Contents();
-const streamRef = contents && "get" in contents ? contents.get(0) : contents;
-const stream = rotated.context.lookup(streamRef);
-assert.ok(stream instanceof PDFRawStream);
-const draw = new TextDecoder().decode(decodePDFRawStream(stream).decode());
-const [translate, rotate, rescale] = draw.split("\n").filter((line) => line.endsWith(" cm"))
-  .map((line) => line.split(" ").slice(0, 6).map(Number));
+function transforms(document: typeof rotated, index: number) {
+  const contents = document.getPage(index).node.Contents();
+  const streamRef = contents && "get" in contents ? contents.get(0) : contents;
+  const stream = document.context.lookup(streamRef);
+  assert.ok(stream instanceof PDFRawStream);
+  const draw = new TextDecoder().decode(decodePDFRawStream(stream).decode());
+  return draw.split("\n").filter((line) => line.endsWith(" cm"))
+    .map((line) => line.split(" ").slice(0, 6).map(Number));
+}
+const [translate, rotate, rescale] = transforms(rotated, 0);
 assert.equal(rotate[1], -1);
 assert.equal(rotate[2], 1);
 const sheet = rotated.getPage(0).getSize();
@@ -216,6 +225,13 @@ const { orderId: layoutOrderId } = await result(await create.POST(request(buyerT
   ...input, submissionId: layoutSubmission, files: [{ name: "layout.pdf", path: layoutPath, pageRange: "1, 3" }],
 })));
 await result(await layoutRoute.POST(request(strangerToken, { orderId: layoutOrderId, index: 0, layout })), 403);
+const sourceRequest = { orderId: layoutOrderId, index: 0, mode: "source" };
+await result(await layoutRoute.POST(request(strangerToken, sourceRequest)), 403);
+const layoutSource = await layoutRoute.POST(request(ownerToken, sourceRequest));
+assert.equal(layoutSource.status, 200);
+assert.equal(layoutSource.headers.get("Cache-Control"), "private, no-store");
+assert.equal(decodeURIComponent(layoutSource.headers.get("X-PaperFlow-Page-Range") ?? ""), "1, 3");
+assert.deepEqual(new Uint8Array(await layoutSource.arrayBuffer()), content);
 const layoutPreview = await layoutRoute.POST(request(ownerToken, { orderId: layoutOrderId, index: 0, layout }));
 assert.equal(layoutPreview.status, 200);
 const previewPdf = await PDFDocument.load(await layoutPreview.arrayBuffer());
@@ -240,6 +256,16 @@ assert.equal(prepared.status, 200);
 const preparedPdf = await PDFDocument.load(await prepared.arrayBuffer());
 assert.equal(preparedPdf.getPageCount(), 2);
 assert.equal(Math.round(preparedPdf.getPage(0).getWidth()), 842);
+const uneditedPdf = await PDFDocument.load(await renderPrintLayout(content, "pdf", "1,3", { ...initialPrintLayout, orientation }));
+assert.deepEqual(transforms(preparedPdf, 0), transforms(uneditedPdf, 0));
+const [placement, , stretch] = transforms(preparedPdf, 1);
+const sourceSize = (await PDFDocument.load(content)).getPage(2).getSize();
+const editedSheet = preparedPdf.getPage(1).getSize();
+const printableWidth = editedSheet.width - 2 * margin, printableHeight = editedSheet.height - 2 * margin;
+assert.ok(Math.abs(placement[4] - (margin + frame.x * printableWidth)) < 0.001);
+assert.ok(Math.abs(placement[5] - (margin + (1 - frame.y - frame.height) * printableHeight)) < 0.001);
+assert.ok(Math.abs(stretch[0] * sourceSize.width * crop.width - frame.width * printableWidth) < 0.001);
+assert.ok(Math.abs(stretch[3] * sourceSize.height * crop.height - frame.height * printableHeight) < 0.001);
 const [originalFile] = await adminStorage.bucket().file(layoutPath).download();
 assert.equal((await PDFDocument.load(originalFile)).getPageCount(), 3);
 await result(await print.PATCH(request(ownerToken, {

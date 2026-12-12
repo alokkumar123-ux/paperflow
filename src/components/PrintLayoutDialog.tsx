@@ -1,9 +1,13 @@
+
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { Loader2, Printer, X } from "lucide-react";
+import { ChevronLeft, ChevronRight, Loader2, Printer, X } from "lucide-react";
+import type { PDFDocumentLoadingTask, PDFDocumentProxy, RenderTask } from "pdfjs-dist";
+import PrintLayoutSelection from "@/components/PrintLayoutSelection";
 import { authFetch } from "@/lib/auth-fetch";
-import { initialPrintLayout, paperSizes, parsePrintLayout, type PrintLayout } from "@/lib/print-layout";
+import { centredFrame, fullPage, initialPrintLayout, margin, paperGeometry, paperSizes, type PageEdit, type PrintLayout } from "@/lib/print-layout";
+import { getSelectedPageNumbers } from "@/lib/utils";
 
 interface Props {
   orderId: string;
@@ -15,15 +19,23 @@ interface Props {
   onPrint: (layout?: PrintLayout) => void;
 }
 
-const trimEdges = ["left", "top", "right", "bottom"] as const;
+type Preview = { url: string; width: number; height: number };
+type Source = { index: number; pages: number[] } & ({ pdf: PDFDocumentProxy } | { image: Preview });
+const selectClass = "mt-1 block w-full rounded-lg border border-neutral-400 bg-white p-2 font-normal";
+const buttonClass = "rounded-lg border border-neutral-400 px-3 py-2 font-bold hover:bg-neutral-100 disabled:opacity-40";
 
 export default function PrintLayoutDialog({ orderId, ticketNumber, files, initialIndex, jobSummary, onClose, onPrint }: Props) {
   const [layout, setLayout] = useState(initialPrintLayout);
   const [index, setIndex] = useState(initialIndex);
-  const [preview, setPreview] = useState<{ url: string; index: number; layout: PrintLayout }>();
-  const [error, setError] = useState("");
-  const [loading, setLoading] = useState(false);
+  const [position, setPosition] = useState(0);
+  const [mode, setMode] = useState<"crop" | "arrange">("arrange");
+  const [source, setSource] = useState<Source>();
+  const [preview, setPreview] = useState<Preview & { source: Source; number: number }>();
+  const [fileError, setFileError] = useState("");
+  const [pageError, setPageError] = useState("");
+  const [zoom, setZoom] = useState(1);
   const dialog = useRef<HTMLDialogElement>(null);
+  const area = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     const element = dialog.current;
@@ -32,44 +44,115 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
   }, []);
 
   useEffect(() => {
-    setError("");
-    setPreview(undefined);
-    if (!parsePrintLayout(layout)) {
-      setError("Leave at least 10% of the page on each axis.");
-      setLoading(false);
-      return;
-    }
     const controller = new AbortController();
-    let url = "";
-    setLoading(true);
-    const timer = window.setTimeout(async () => {
+    const { signal } = controller;
+    let task: PDFDocumentLoadingTask | undefined;
+    let imageUrl = "";
+    setSource(undefined);
+    setFileError("");
+    async function openFile() {
       try {
         const result = await authFetch("/api/print/layout", {
           method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ orderId, index, layout }), signal: controller.signal,
+          body: JSON.stringify({ orderId, index, mode: "source" }), signal,
         });
-        const pdf = await result.blob();
-        if (!controller.signal.aborted) {
-          url = URL.createObjectURL(pdf);
-          setPreview({ url, index, layout });
+        if (result.headers.get("Content-Type") === "application/pdf") {
+          const range = decodeURIComponent(result.headers.get("X-PaperFlow-Page-Range") ?? "");
+          const [pdfjs, data] = await Promise.all([import("pdfjs-dist"), result.arrayBuffer()]);
+          if (signal.aborted) return;
+          pdfjs.GlobalWorkerOptions.workerSrc = "/pdf.worker.min.mjs";
+          task = pdfjs.getDocument({ data });
+          const pdf = await task.promise;
+          const pages = getSelectedPageNumbers(range, pdf.numPages);
+          if (!pages.length) throw new Error("There are no pages to preview.");
+          if (!signal.aborted) setSource({ index, pages, pdf });
+        } else {
+          const blob = await result.blob();
+          if (signal.aborted) return;
+          imageUrl = URL.createObjectURL(blob);
+          const image = new Image();
+          image.src = imageUrl;
+          await image.decode();
+          const pointsPerPixel = 72 / 300;
+          if (!signal.aborted) setSource({ index, pages: [1], image: {
+            url: imageUrl, width: image.naturalWidth * pointsPerPixel, height: image.naturalHeight * pointsPerPixel,
+          } });
         }
       } catch (problem) {
-        if (!controller.signal.aborted) setError(problem instanceof Error ? problem.message : "Could not prepare the preview.");
-      } finally {
-        if (!controller.signal.aborted) setLoading(false);
+        if (!signal.aborted) setFileError(problem instanceof Error ? problem.message : "Could not open the file.");
       }
-    }, 300);
+    }
+    void openFile();
     return () => {
-      window.clearTimeout(timer);
       controller.abort();
-      if (url) URL.revokeObjectURL(url);
+      void task?.destroy().catch(() => {});
+      if (imageUrl) URL.revokeObjectURL(imageUrl);
     };
-  }, [orderId, index, layout]);
+  }, [index, orderId]);
 
-  const display = preview?.index === index && preview.layout === layout ? preview.url : undefined;
+  const active = source?.index === index ? source : undefined;
+  const number = active?.pages[position];
+
+  useEffect(() => {
+    if (!active || !number || !("pdf" in active)) return;
+    const current = active;
+    const pageNumber = number;
+    let cancelled = false;
+    let render: RenderTask | undefined;
+    setPreview(undefined);
+    setPageError("");
+    async function drawPage() {
+      try {
+        const page = await current.pdf.getPage(pageNumber);
+        if (cancelled) return;
+        const { width, height } = page.getViewport({ scale: 1 });
+        const viewport = page.getViewport({ scale: 1800 / Math.max(width, height) });
+        const canvas = document.createElement("canvas");
+        canvas.width = Math.ceil(viewport.width);
+        canvas.height = Math.ceil(viewport.height);
+        render = page.render({ canvas, viewport });
+        await render.promise;
+        if (!cancelled) setPreview({ url: canvas.toDataURL(), width, height, source: current, number: pageNumber });
+      } catch {
+        if (!cancelled) setPageError("PaperFlow could not preview this PDF page.");
+      }
+    }
+    void drawPage();
+    return () => {
+      cancelled = true;
+      render?.cancel();
+    };
+  }, [active, number]);
+
+  const display = active && ("image" in active ? active.image : preview?.source === active && preview.number === number ? preview : undefined);
+  const error = fileError || (active && "pdf" in active ? pageError : "");
+  const pageEdit = number ? layout.edits?.[index]?.[number] : undefined;
+  const crop = pageEdit?.crop ?? fullPage;
+  const frame = display && (pageEdit?.frame ?? centredFrame(display.width * crop.width, display.height * crop.height, layout));
+  const paper = paperGeometry(layout);
+  const boardWidth = mode === "crop" && display ? display.width : paper.width;
+  const boardHeight = mode === "crop" && display ? display.height : paper.height;
+
+  function editPage(edit: PageEdit) {
+    if (!number) return;
+    setLayout((current) => {
+      const pages = { ...current.edits?.[index] };
+      if (edit.crop || edit.frame) pages[number] = edit;
+      else delete pages[number];
+      return { ...current, edits: { ...current.edits, [index]: pages } };
+    });
+  }
+
+  function switchFile(next: number) {
+    setFileError("");
+    setPageError("");
+    setIndex(next);
+    setPosition(0);
+  }
+
   return (
     <dialog ref={dialog} aria-labelledby="print-layout-title" onCancel={onClose}
-      className="m-auto max-h-[92dvh] w-[min(960px,calc(100%-24px))] overflow-auto rounded-2xl border-2 border-black bg-white p-0 text-neutral-900 shadow-[6px_6px_0px_#191919] backdrop:bg-black/60">
+      className="m-auto max-h-[94dvh] w-[min(1120px,calc(100%-24px))] overflow-auto rounded-2xl border-2 border-black bg-white p-0 text-neutral-900 shadow-[6px_6px_0px_#191919] backdrop:bg-black/60">
       <header className="flex items-start justify-between gap-4 border-b border-neutral-200 px-5 py-4">
         <div>
           <h2 id="print-layout-title" className="text-lg font-black">Print layout</h2>
@@ -77,59 +160,103 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
         </div>
         <button type="button" aria-label="Close print layout" onClick={onClose} className="rounded p-2 hover:bg-neutral-100"><X size={18} /></button>
       </header>
-      <div className="grid gap-5 p-5 md:grid-cols-[minmax(0,1fr)_minmax(240px,300px)]">
-        <div className="grid min-h-[280px] place-items-center overflow-hidden rounded-xl border border-neutral-200 bg-neutral-100 md:min-h-[490px]" aria-busy={loading}>
-          {display ? (
-            <iframe title="Preview of centered print layout" src={display + "#toolbar=0"} className="h-[55dvh] min-h-[280px] w-full border-0" />
-          ) : (
-            <p role={error ? "alert" : "status"} className="flex items-center gap-2 p-4 text-center text-sm text-neutral-700">
-              {loading && <Loader2 size={16} className="shrink-0 animate-spin" />}
-              {error || "Preparing preview…"}
-            </p>
-          )}
-        </div>
-        <div className="space-y-4 text-sm">
-          {files.length > 1 && <label className="block font-bold">Preview file
-            <select value={index} onChange={(event) => setIndex(Number(event.target.value))} className="mt-1 block w-full rounded-lg border border-neutral-400 p-2 font-normal">
-              {files.map((name, i) => <option key={i} value={i}>{name}</option>)}
-            </select>
-          </label>}
-          <div className="grid grid-cols-2 gap-3">
-            <label className="font-bold">Paper
-              <select value={layout.paper} onChange={(event) => setLayout({ ...layout, paper: event.target.value as PrintLayout["paper"] })} className="mt-1 block w-full rounded-lg border border-neutral-400 p-2 font-normal">
-                {Object.keys(paperSizes).map((paper) => <option key={paper}>{paper}</option>)}
-              </select>
-            </label>
-            <label className="font-bold">Orientation
-              <select value={layout.orientation} onChange={(event) => setLayout({ ...layout, orientation: event.target.value as PrintLayout["orientation"] })} className="mt-1 block w-full rounded-lg border border-neutral-400 p-2 font-normal">
-                <option value="portrait">Portrait</option>
-                <option value="landscape">Landscape</option>
+      <div className="grid gap-5 p-5 md:grid-cols-[minmax(0,1fr)_minmax(220px,258px)]">
+        <div className="min-w-0 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
+            <div className="flex gap-1 rounded-lg bg-neutral-100 p-1" role="group" aria-label="Editing tool">
+              {(["crop", "arrange"] as const).map((tool) => (
+                <button key={tool} type="button" aria-pressed={mode === tool} onClick={() => setMode(tool)}
+                  className={"rounded-md px-3 py-1.5 font-bold " + (mode === tool ? "bg-neutral-900 text-white" : "hover:bg-neutral-200")}>{tool === "crop" ? "Crop" : "Arrange"}</button>
+              ))}
+            </div>
+            <label className="flex items-center gap-2">Zoom
+              <select value={zoom} onChange={(event) => setZoom(Number(event.target.value))} className="rounded-lg border border-neutral-400 p-1.5">
+                <option value={1}>Fit</option><option value={1.5}>1.5×</option><option value={2}>2×</option>
               </select>
             </label>
           </div>
-          <label className="block font-bold">Scale
-            <select value={layout.scale} onChange={(event) => setLayout({ ...layout, scale: event.target.value as PrintLayout["scale"] })} className="mt-1 block w-full rounded-lg border border-neutral-400 p-2 font-normal">
-              <option value="fit">Fit and center</option>
-              <option value="actual">Actual size and center</option>
+          <div className="h-[min(53dvh,560px)] min-h-[260px] overflow-auto rounded-xl border border-neutral-200 bg-neutral-100 [container-type:size]" aria-busy={!display && !error}>
+            {display ? (
+              <div className="grid min-h-full min-w-full place-items-center p-4" style={{ width: zoom * 100 + "%", height: zoom * 100 + "%" }}>
+                <div className="relative bg-white shadow-md"
+                  style={{ width: "min(" + (zoom * 100) + "cqw - 32px, (" + (zoom * 100) + "cqh - 32px) * " + (boardWidth / boardHeight) + ")", aspectRatio: boardWidth / boardHeight }}>
+                  {mode === "crop" ? (
+                    <div ref={area} className="absolute inset-0 overflow-hidden" key={"crop-" + index + "-" + number}>
+                      <img src={display.url} alt="" draggable={false} className="pointer-events-none absolute inset-0 size-full" />
+                      <PrintLayoutSelection area={area} rect={crop} label="crop area" shade onChange={(next) => editPage({ ...pageEdit, crop: next })} />
+                    </div>
+                  ) : (
+                    <div ref={area} className="absolute outline outline-dashed outline-neutral-300" key={"arrange-" + index + "-" + number}
+                      style={{ inset: (100 * margin / paper.height) + "% " + (100 * margin / paper.width) + "%" }}>
+                      {frame ? (
+                        <PrintLayoutSelection area={area} rect={frame} label="page on paper" onChange={(next) => editPage({ ...pageEdit, frame: next })}>
+                          <div className="pointer-events-none absolute inset-0 overflow-hidden">
+                            <img src={display.url} alt="" draggable={false} className="absolute max-w-none"
+                              style={{ left: (-100 * crop.x / crop.width) + "%", top: (-100 * crop.y / crop.height) + "%",
+                                width: (100 / crop.width) + "%", height: (100 / crop.height) + "%" }} />
+                          </div>
+                        </PrintLayoutSelection>
+                      ) : (
+                        <p role="alert" className="p-4 text-center text-sm">This page is too large at actual size. Choose Fit and center or crop the page.</p>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <p role={error ? "alert" : "status"} className="flex h-full items-center justify-center gap-2 p-4 text-center text-sm text-neutral-700">
+                {!error && <Loader2 size={16} className="shrink-0 animate-spin" />}{error || "Opening preview…"}
+              </p>
+            )}
+          </div>
+        </div>
+        <div className="space-y-4 text-sm">
+          {files.length > 1 && <label className="block font-bold">File
+            <select value={index} onChange={(event) => switchFile(Number(event.target.value))} className={selectClass}>
+              {files.map((name, i) => <option key={i} value={i}>{name}</option>)}
+            </select>
+          </label>}
+          {active && <div>
+            <label htmlFor="layout-page" className="block font-bold">Page</label>
+            <div className="mt-1 flex items-stretch gap-1">
+              <button type="button" aria-label="Previous page" className={buttonClass} disabled={position === 0} onClick={() => setPosition(position - 1)}><ChevronLeft size={16} /></button>
+              <select id="layout-page" value={position} onChange={(event) => setPosition(Number(event.target.value))}
+                className="min-w-0 flex-1 rounded-lg border border-neutral-400 bg-white p-2">
+                {active.pages.map((page, i) => <option key={page} value={i}>Page {page}{layout.edits?.[index]?.[page] ? " · Edited" : ""}</option>)}
+              </select>
+              <button type="button" aria-label="Next page" className={buttonClass} disabled={position >= active.pages.length - 1} onClick={() => setPosition(position + 1)}><ChevronRight size={16} /></button>
+            </div>
+          </div>}
+          <div className="grid grid-cols-2 gap-2">
+            <label className="font-bold">Paper
+              <select value={layout.paper} onChange={(event) => setLayout({ ...layout, paper: event.target.value as PrintLayout["paper"] })} className={selectClass}>
+                {Object.keys(paperSizes).map((size) => <option key={size}>{size}</option>)}
+              </select>
+            </label>
+            <label className="font-bold">Orientation
+              <select value={layout.orientation} onChange={(event) => setLayout({ ...layout, orientation: event.target.value as PrintLayout["orientation"] })} className={selectClass}>
+                <option value="portrait">Portrait</option><option value="landscape">Landscape</option>
+              </select>
+            </label>
+          </div>
+          <label className="block font-bold">Default scale
+            <select value={layout.scale} onChange={(event) => setLayout({ ...layout, scale: event.target.value as PrintLayout["scale"] })} className={selectClass}>
+              <option value="fit">Fit and center</option><option value="actual">Actual size and center</option>
             </select>
           </label>
-          <fieldset className="space-y-2">
-            <legend className="font-bold">Trim edges (%)</legend>
-            <div className="grid grid-cols-2 gap-2">
-              {trimEdges.map((edge) => <label key={edge} className="capitalize">{edge}
-                <input type="number" min={0} max={80} step={1} value={layout.trim[edge]}
-                  onChange={(event) => setLayout({ ...layout, trim: { ...layout.trim, [edge]: Math.max(0, Math.min(80, Number(event.target.value))) } })}
-                  className="mt-1 block w-full rounded-lg border border-neutral-400 p-2" />
-              </label>)}
-            </div>
-          </fieldset>
-          <p className="text-xs text-neutral-600">Preview shows the first selected page. Check all files before trimming because these settings apply to every printed page.</p>
-          {layout.scale === "actual" && <p className="text-xs text-neutral-600">Images use 300 pixels per inch at actual size.</p>}
+          <p className="text-neutral-600">{mode === "crop"
+            ? "Drag the handles around what you want to keep. Then choose Arrange to place the cropped page on the paper."
+            : "Drag the page to move it. Drag the sides or corners to stretch it. The dashed line marks the printable area."}</p>
+          <div className="flex flex-wrap gap-2">
+            {mode === "arrange" && <button type="button" className={buttonClass} disabled={!pageEdit?.frame} onClick={() => editPage({ crop: pageEdit?.crop })}>Reset placement</button>}
+            <button type="button" className={buttonClass} disabled={!pageEdit} onClick={() => editPage({})}>Reset page</button>
+          </div>
         </div>
       </div>
       <footer className="flex flex-wrap justify-end gap-2 border-t border-neutral-200 p-5">
         <button type="button" onClick={() => onPrint()} className="rounded-lg border border-neutral-800 px-4 py-2 text-sm font-bold">Print original</button>
-        <button type="button" onClick={() => onPrint(layout)} disabled={!display} className="flex items-center gap-2 rounded-lg bg-neutral-900 px-4 py-2 text-sm font-bold text-white disabled:opacity-50">
+        <button type="button" onClick={() => onPrint(layout)} disabled={!display || !frame}
+          className="flex items-center gap-2 rounded-lg bg-neutral-900 px-4 py-2 text-sm font-bold text-white disabled:opacity-50">
           <Printer size={16} /> Print with layout
         </button>
       </footer>
