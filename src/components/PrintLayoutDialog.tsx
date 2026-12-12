@@ -7,6 +7,7 @@ import type { PDFDocumentLoadingTask, PDFDocumentProxy, RenderTask } from "pdfjs
 import PrintLayoutSelection from "@/components/PrintLayoutSelection";
 import { authFetch } from "@/lib/auth-fetch";
 import { centredFrame, fullPage, initialPrintLayout, margin, paperGeometry, paperSizes, type PageEdit, type PrintLayout } from "@/lib/print-layout";
+import type { PrintOptions } from "@/lib/print-options";
 import { getSelectedPageNumbers } from "@/lib/utils";
 
 interface Props {
@@ -15,8 +16,9 @@ interface Props {
   files: string[];
   initialIndex: number;
   jobSummary: string;
+  orderColor: PrintOptions["colorType"];
   onClose: () => void;
-  onPrint: (layout?: PrintLayout) => void;
+  onPrint: (layout: PrintLayout | undefined, colorType: PrintOptions["colorType"]) => void;
 }
 
 type Preview = { url: string; width: number; height: number };
@@ -24,8 +26,9 @@ type Source = { index: number; pages: number[] } & ({ pdf: PDFDocumentProxy } | 
 const selectClass = "mt-1 block w-full rounded-lg border border-neutral-400 bg-white p-2 font-normal";
 const buttonClass = "rounded-lg border border-neutral-400 px-3 py-2 font-bold hover:bg-neutral-100 disabled:opacity-40";
 
-export default function PrintLayoutDialog({ orderId, ticketNumber, files, initialIndex, jobSummary, onClose, onPrint }: Props) {
+export default function PrintLayoutDialog({ orderId, ticketNumber, files, initialIndex, jobSummary, orderColor, onClose, onPrint }: Props) {
   const [layout, setLayout] = useState(initialPrintLayout);
+  const [colorType, setColorType] = useState(orderColor);
   const [index, setIndex] = useState(initialIndex);
   const [position, setPosition] = useState(0);
   const [mode, setMode] = useState<"crop" | "arrange">("arrange");
@@ -144,6 +147,7 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
   const paper = paperGeometry(layout);
   const boardWidth = mode === "crop" && display ? display.width : paper.width;
   const boardHeight = mode === "crop" && display ? display.height : paper.height;
+  const previewColor = colorType === "grayscale" ? " grayscale" : "";
 
   function editPage(edit: PageEdit) {
     if (!number) return;
@@ -203,7 +207,7 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
                   style={{ width: "min(" + (zoom * 100) + "cqw - 32px, (" + (zoom * 100) + "cqh - 32px) * " + (boardWidth / boardHeight) + ")", aspectRatio: boardWidth / boardHeight }}>
                   {mode === "crop" ? (
                     <div ref={area} className="absolute inset-0 overflow-hidden" key={"crop-" + index + "-" + number}>
-                      <img src={display.url} alt="" draggable={false} className="pointer-events-none absolute inset-0 size-full" />
+                      <img src={display.url} alt="" draggable={false} className={"pointer-events-none absolute inset-0 size-full" + previewColor} />
                       <PrintLayoutSelection area={area} rect={crop} label="crop area" shade onChange={(next) => editPage({ ...pageEdit, crop: next })} />
                     </div>
                   ) : (
@@ -212,7 +216,7 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
                       {frame ? (
                         <PrintLayoutSelection area={area} rect={frame} label="page on paper" onChange={(next) => editPage({ ...pageEdit, frame: next })}>
                           <div className="pointer-events-none absolute inset-0 overflow-hidden">
-                            <img src={display.url} alt="" draggable={false} className="absolute max-w-none"
+                            <img src={display.url} alt="" draggable={false} className={"absolute max-w-none" + previewColor}
                               style={{ left: (-100 * crop.x / crop.width) + "%", top: (-100 * crop.y / crop.height) + "%",
                                 width: (100 / crop.width) + "%", height: (100 / crop.height) + "%" }} />
                           </div>
@@ -268,6 +272,12 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
               </select>
             </label>
           </div>
+          <label className="block font-bold">Print color
+            <select value={colorType} onChange={(event) => setColorType(event.target.value === "color" ? "color" : "grayscale")} className={selectClass}>
+              <option value="grayscale">Black &amp; white</option>
+              <option value="color">Color</option>
+            </select>
+          </label>
           <label className="block font-bold">Default scale
             <select value={layout.scale} onChange={(event) => setLayout({ ...layout, scale: event.target.value as PrintLayout["scale"] })} className={selectClass}>
               <option value="fit">Fit and center</option><option value="actual">Actual size and center</option>
@@ -283,8 +293,8 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
         </div>
       </div>
       <footer className="flex shrink-0 flex-wrap justify-end gap-2 border-t border-neutral-200 px-3 py-2 md:px-5">
-        <button type="button" onClick={() => onPrint()} className="rounded-lg border border-neutral-800 px-4 py-2 text-sm font-bold">Print original</button>
-        <button type="button" onClick={() => onPrint(layout)} disabled={!hasPagesToPrint || (!removed && (!display || !frame))}
+        <button type="button" onClick={() => onPrint(undefined, colorType)} className="rounded-lg border border-neutral-800 px-4 py-2 text-sm font-bold">Print original</button>
+        <button type="button" onClick={() => onPrint(layout, colorType)} disabled={!hasPagesToPrint || (!removed && (!display || !frame))}
           className="flex items-center gap-2 rounded-lg bg-neutral-900 px-4 py-2 text-sm font-bold text-white disabled:opacity-50">
           <Printer size={16} /> Print with layout
         </button>

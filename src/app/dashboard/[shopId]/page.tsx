@@ -10,6 +10,7 @@ import { collections } from "@/lib/collections";
 import { authFetch, authPost } from "@/lib/auth-fetch";
 import PrintLayoutDialog from "@/components/PrintLayoutDialog";
 import type { PrintLayout } from "@/lib/print-layout";
+import type { PrintOptions } from "@/lib/print-options";
 import { connectPrinter, inspectPrinter, sendPrintDocuments, sendTestPage } from "@/lib/qz-client";
 import {
   collection,
@@ -322,7 +323,7 @@ export default function DashboardShopPage({
     }
   }
 
-  const handleStartPrinting = async (order: Order, layout?: PrintLayout) => {
+  const handleStartPrinting = async (order: Order, layout?: PrintLayout, colorType?: PrintOptions["colorType"]) => {
     if (printBusy.current) return;
     if (!activePrinter) {
       setShowPrinterModal(true);
@@ -350,7 +351,7 @@ export default function DashboardShopPage({
       const qz = await connectPrinter(shopId);
       await inspectPrinter(qz, activePrinter);
       const job = await (await authPost("/api/print/attempt", {
-        orderId: order.id, printer: activePrinter, confirmRetry: retry, layout,
+        orderId: order.id, printer: activePrinter, confirmRetry: retry, layout, colorType,
       })).json();
       attemptId = job.id;
       await sendPrintDocuments(qz, activePrinter, job, (count) => { submitted = count; });
@@ -937,15 +938,15 @@ export default function DashboardShopPage({
           ticketNumber={layoutOrder.ticketNumber}
           files={layoutOrder.files?.length ? layoutOrder.files.map((file) => file.name) : [layoutOrder.fileName]}
           initialIndex={printPreview.index}
+          orderColor={layoutOrder.color === "color" ? "color" : "grayscale"}
           jobSummary={[
             layoutOrder.copies + (layoutOrder.copies === 1 ? " copy" : " copies"),
-            layoutOrder.color === "bw" ? "B&W" : "Color",
             layoutOrder.sides === "duplex" ? "Double-sided" : "Single-sided",
           ].join(" · ")}
           onClose={() => setPrintPreview(null)}
-          onPrint={(layout) => {
+          onPrint={(layout, colorType) => {
             setPrintPreview(null);
-            void handleStartPrinting(layoutOrder, layout);
+            void handleStartPrinting(layoutOrder, layout, colorType);
           }}
         />
       )}

@@ -12,9 +12,12 @@ const duration = 5 * 60_000;
 
 export async function POST(request: Request) {
   try {
-    const { orderId, printer, confirmRetry, layout: input } = await request.json();
+    const { orderId, printer, confirmRetry, colorType, layout: input } = await request.json();
     const layout = input == null ? null : parsePrintLayout(input);
     if (input != null && !layout) throw new RequestError(400, "Check the paper size and page layout.");
+    if (colorType !== undefined && colorType !== "grayscale" && colorType !== "color") {
+      throw new RequestError(400, "Choose Black & white or Color.");
+    }
     const { ref, order, user } = await requireOrder(request, orderId);
     if (typeof printer !== "string" || !printer.trim() || printer.length > 255) {
       throw new RequestError(400, "Choose an installed printer.");
@@ -25,7 +28,7 @@ export async function POST(request: Request) {
     const attemptRef = adminDb.collection(collections.printAttempts).doc(id);
     const options: PrintOptions = {
       copies: Number(order.copies),
-      colorType: order.color === "color" ? "color" : "grayscale",
+      colorType: colorType ?? (order.color === "color" ? "color" : "grayscale"),
       duplex: order.sides === "duplex" ? "long-edge" : "one-sided",
       jobName: `PaperFlow ${String(order.ticketNumber).slice(0, 50)} ${id.slice(0, 8)}`,
       ...(layout ? layoutPrintOptions(layout) : {}),

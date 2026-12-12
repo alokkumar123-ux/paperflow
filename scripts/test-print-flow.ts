@@ -237,7 +237,10 @@ assert.equal(layoutPreview.status, 200);
 const previewPdf = await PDFDocument.load(await layoutPreview.arrayBuffer());
 assert.equal(previewPdf.getPageCount(), 1);
 assert.equal(Math.round(previewPdf.getPage(0).getWidth()), 842);
-const layoutJob = await result(await print.POST(request(ownerToken, { orderId: layoutOrderId, printer, layout })));
+await result(await print.POST(request(ownerToken, { orderId: layoutOrderId, printer, layout, colorType: "sepia" })), 400);
+const layoutJob = await result(await print.POST(request(ownerToken, { orderId: layoutOrderId, printer, layout, colorType: "color" })));
+assert.equal(layoutJob.options.colorType, "color");
+assert.equal((await getDoc(doc(buyerClient.db, collections.orders, layoutOrderId))).get("color"), "bw");
 assert.deepEqual(
   { size: layoutJob.options.size, units: layoutJob.options.units,
     orientation: layoutJob.options.orientation, scaleContent: layoutJob.options.scaleContent },
@@ -279,7 +282,7 @@ const removalFiles = ["first.pdf", "second.pdf"].map((name, index) => ({
 }));
 await Promise.all(removalFiles.map((file) => uploadBytes(ref(buyerClient.storage, file.path), content, { contentType: "application/pdf" })));
 const { orderId: removalOrderId } = await result(await create.POST(request(buyerToken, {
-  ...input, submissionId: removalSubmission, files: removalFiles,
+  ...input, color: "color", submissionId: removalSubmission, files: removalFiles,
 })));
 const removed = { removed: true } as const;
 const removalLayout = {
@@ -290,7 +293,10 @@ assert.equal(parsePrintLayout({ ...initialPrintLayout, edits: { 0: { 1: { remove
 await result(await print.POST(request(ownerToken, { orderId: removalOrderId, printer, layout: {
   ...removalLayout, edits: { 0: { 2: removed }, 1: { 1: removed, 3: removed } },
 } })), 422);
-const removalJob = await result(await print.POST(request(ownerToken, { orderId: removalOrderId, printer, layout: removalLayout })));
+const removalJob = await result(await print.POST(request(ownerToken, {
+  orderId: removalOrderId, printer, layout: removalLayout, colorType: "grayscale",
+})));
+assert.equal(removalJob.options.colorType, "grayscale");
 assert.equal(removalJob.data.length, 1);
 const removalUrl = new URL(removalJob.data[0].data);
 await result(await layoutRoute.GET(new Request(removalUrl)), 404);
