@@ -2,7 +2,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { ChevronLeft, ChevronRight, Loader2, Printer, X } from "lucide-react";
+import { ChevronLeft, ChevronRight, Loader2, Printer, Trash2, Undo2, X } from "lucide-react";
 import type { PDFDocumentLoadingTask, PDFDocumentProxy, RenderTask } from "pdfjs-dist";
 import PrintLayoutSelection from "@/components/PrintLayoutSelection";
 import { authFetch } from "@/lib/auth-fetch";
@@ -30,6 +30,7 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
   const [position, setPosition] = useState(0);
   const [mode, setMode] = useState<"crop" | "arrange">("arrange");
   const [source, setSource] = useState<Source>();
+  const [pageCounts, setPageCounts] = useState<Record<number, number>>({});
   const [preview, setPreview] = useState<Preview & { source: Source; number: number }>();
   const [fileError, setFileError] = useState("");
   const [pageError, setPageError] = useState("");
@@ -65,7 +66,10 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
           const pdf = await task.promise;
           const pages = getSelectedPageNumbers(range, pdf.numPages);
           if (!pages.length) throw new Error("There are no pages to preview.");
-          if (!signal.aborted) setSource({ index, pages, pdf });
+          if (!signal.aborted) {
+            setPageCounts((current) => ({ ...current, [index]: pages.length }));
+            setSource({ index, pages, pdf });
+          }
         } else {
           const blob = await result.blob();
           if (signal.aborted) return;
@@ -74,9 +78,12 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
           image.src = imageUrl;
           await image.decode();
           const pointsPerPixel = 72 / 300;
-          if (!signal.aborted) setSource({ index, pages: [1], image: {
-            url: imageUrl, width: image.naturalWidth * pointsPerPixel, height: image.naturalHeight * pointsPerPixel,
-          } });
+          if (!signal.aborted) {
+            setPageCounts((current) => ({ ...current, [index]: 1 }));
+            setSource({ index, pages: [1], image: {
+              url: imageUrl, width: image.naturalWidth * pointsPerPixel, height: image.naturalHeight * pointsPerPixel,
+            } });
+          }
         }
       } catch (problem) {
         if (!signal.aborted) setFileError(problem instanceof Error ? problem.message : "Could not open the file.");
@@ -127,6 +134,11 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
   const display = active && ("image" in active ? active.image : preview?.source === active && preview.number === number ? preview : undefined);
   const error = fileError || (active && "pdf" in active ? pageError : "");
   const pageEdit = number ? layout.edits?.[index]?.[number] : undefined;
+  const removed = pageEdit?.removed === true;
+  const hasPagesToPrint = files.some((_, fileIndex) =>
+    pageCounts[fileIndex] === undefined ||
+    Object.values(layout.edits?.[fileIndex] ?? {}).filter((edit) => edit.removed).length < pageCounts[fileIndex],
+  );
   const crop = pageEdit?.crop ?? fullPage;
   const frame = display && (pageEdit?.frame ?? centredFrame(display.width * crop.width, display.height * crop.height, layout));
   const paper = paperGeometry(layout);
@@ -137,10 +149,15 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
     if (!number) return;
     setLayout((current) => {
       const pages = { ...current.edits?.[index] };
-      if (edit.crop || edit.frame) pages[number] = edit;
+      if (edit.crop || edit.frame || edit.removed) pages[number] = edit;
       else delete pages[number];
       return { ...current, edits: { ...current.edits, [index]: pages } };
     });
+  }
+
+  function togglePageRemoval() {
+    const { crop, frame, removed } = pageEdit ?? {};
+    editPage({ crop, frame, ...(removed ? {} : { removed: true }) });
   }
 
   function switchFile(next: number) {
@@ -175,8 +192,12 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
               </select>
             </label>
           </div>
-          <div className="h-[48dvh] min-h-[220px] shrink-0 overflow-auto rounded-xl border border-neutral-200 bg-neutral-100 [container-type:size] md:h-auto md:min-h-0 md:flex-1" aria-busy={!display && !error}>
-            {display ? (
+          <div className="h-[48dvh] min-h-[220px] shrink-0 overflow-auto rounded-xl border border-neutral-200 bg-neutral-100 [container-type:size] md:h-auto md:min-h-0 md:flex-1" aria-busy={!removed && !display && !error}>
+            {removed ? (
+              <p role="status" className="grid h-full place-items-center p-4 text-center text-sm text-neutral-700">
+                Page {number} is removed from this print job.
+              </p>
+            ) : display ? (
               <div className="grid min-h-full min-w-full place-items-center p-4" style={{ width: zoom * 100 + "%", height: zoom * 100 + "%" }}>
                 <div className="relative bg-white shadow-md"
                   style={{ width: "min(" + (zoom * 100) + "cqw - 32px, (" + (zoom * 100) + "cqh - 32px) * " + (boardWidth / boardHeight) + ")", aspectRatio: boardWidth / boardHeight }}>
@@ -222,10 +243,18 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
               <button type="button" aria-label="Previous page" className={buttonClass} disabled={position === 0} onClick={() => setPosition(position - 1)}><ChevronLeft size={16} /></button>
               <select id="layout-page" value={position} onChange={(event) => setPosition(Number(event.target.value))}
                 className="min-w-0 flex-1 rounded-lg border border-neutral-400 bg-white p-2">
-                {active.pages.map((page, i) => <option key={page} value={i}>Page {page}{layout.edits?.[index]?.[page] ? " · Edited" : ""}</option>)}
+                {active.pages.map((page, i) => {
+                  const edit = layout.edits?.[index]?.[page];
+                  return <option key={page} value={i}>Page {page}{edit?.removed ? " · Removed" : edit ? " · Edited" : ""}</option>;
+                })}
               </select>
               <button type="button" aria-label="Next page" className={buttonClass} disabled={position >= active.pages.length - 1} onClick={() => setPosition(position + 1)}><ChevronRight size={16} /></button>
+              <button type="button" title={removed ? "Restore page" : "Remove page from print job"} aria-label={removed ? "Restore page" : "Remove page from print job"}
+                onClick={togglePageRemoval} className={buttonClass + (removed ? "" : " text-red-700 hover:bg-red-50")}>
+                {removed ? <Undo2 size={16} /> : <Trash2 size={16} />}
+              </button>
             </div>
+            {!hasPagesToPrint && <p role="status" className="mt-2 text-red-700">Restore at least one page to print with this layout.</p>}
           </div>}
           <div className="grid grid-cols-2 gap-2">
             <label className="font-bold">Paper
@@ -248,14 +277,14 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
             ? "Drag the handles around what you want to keep. Then choose Arrange to place the cropped page on the paper."
             : "Drag the page to move it. Drag the sides or corners to stretch it. The dashed line marks the printable area."}</p>
           <div className="flex flex-wrap gap-2">
-            {mode === "arrange" && <button type="button" className={buttonClass} disabled={!pageEdit?.frame} onClick={() => editPage({ crop: pageEdit?.crop })}>Reset placement</button>}
-            <button type="button" className={buttonClass} disabled={!pageEdit} onClick={() => editPage({})}>Reset page</button>
+            {mode === "arrange" && <button type="button" className={buttonClass} disabled={removed || !pageEdit?.frame} onClick={() => editPage({ crop: pageEdit?.crop })}>Reset placement</button>}
+            <button type="button" className={buttonClass} disabled={removed || !pageEdit} onClick={() => editPage({})}>Reset page</button>
           </div>
         </div>
       </div>
       <footer className="flex shrink-0 flex-wrap justify-end gap-2 border-t border-neutral-200 px-3 py-2 md:px-5">
         <button type="button" onClick={() => onPrint()} className="rounded-lg border border-neutral-800 px-4 py-2 text-sm font-bold">Print original</button>
-        <button type="button" onClick={() => onPrint(layout)} disabled={!display || !frame}
+        <button type="button" onClick={() => onPrint(layout)} disabled={!hasPagesToPrint || (!removed && (!display || !frame))}
           className="flex items-center gap-2 rounded-lg bg-neutral-900 px-4 py-2 text-sm font-bold text-white disabled:opacity-50">
           <Printer size={16} /> Print with layout
         </button>

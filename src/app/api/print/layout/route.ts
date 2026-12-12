@@ -27,14 +27,15 @@ export async function GET(request: Request) {
     if (!/^[0-9a-f-]{36}$/.test(id) || !/^[0-9a-f]{64}$/.test(token) || !/^\d{1,2}$/.test(input)) {
       throw new RequestError(404, "Print file expired or unavailable.");
     }
-    const index = Number(input);
+    const slot = Number(input);
     const attempt = (await adminDb.collection(collections.printAttempts).doc(id).get()).data();
     const layout = parsePrintLayout(attempt?.layout);
     if (!layout || !attempt || attempt.layoutToken !== token || attempt.state !== "active" ||
-        attempt.expiresAt.toMillis() <= Date.now() || index >= attempt.signed) {
+        attempt.expiresAt.toMillis() <= Date.now() || slot >= attempt.signed) {
       throw new RequestError(404, "Print file expired or unavailable.");
     }
     const order = (await adminDb.collection(collections.orders).doc(attempt.orderId).get()).data();
+    const index = attempt.fileIndices ? attempt.fileIndices[slot] : slot;
     const file = order && orderFiles(order)[index];
     if (!file?.path || order?.printAttempt?.id !== id || order.shopId !== attempt.shopId || order.status !== "queued") {
       throw new RequestError(404, "Print file expired or unavailable.");

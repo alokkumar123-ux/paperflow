@@ -9,7 +9,7 @@ export const paperSizes = {
 
 // Coordinates are fractions measured from the top-left of the visible source or printable area.
 export interface PageRect { x: number; y: number; width: number; height: number }
-export interface PageEdit { crop?: PageRect; frame?: PageRect }
+export interface PageEdit { crop?: PageRect; frame?: PageRect; removed?: true }
 type Trims = { left: number; top: number; right: number; bottom: number };
 
 export interface PrintLayout {
@@ -65,8 +65,10 @@ export function parsePrintLayout(input: unknown): PrintLayout | null {
     for (const [number, edit] of Object.entries(pages)) {
       if (++total > 1000 || !/^[1-9]\d{0,8}$/.test(number) || !record(edit)) return null;
       const crop = parseRect(edit.crop), frame = parseRect(edit.frame);
-      if ((edit.crop !== undefined && !crop) || (edit.frame !== undefined && !frame) || (!crop && !frame)) return null;
-      pageEdits[Number(number)] = { ...(crop && { crop }), ...(frame && { frame }) };
+      const removed = edit.removed === true;
+      if ((edit.crop !== undefined && !crop) || (edit.frame !== undefined && !frame) ||
+          (edit.removed !== undefined && !removed) || (!crop && !frame && !removed)) return null;
+      pageEdits[Number(number)] = { ...(crop && { crop }), ...(frame && { frame }), ...(removed && { removed: true }) };
     }
     fileEdits[Number(index)] = pageEdits;
   }

@@ -6,6 +6,7 @@ import { orderFiles, signedFile } from "@/lib/order-files";
 import { apiError, RequestError, requireOrder } from "@/lib/server-access";
 import type { PrintDocument, PrintOptions } from "@/lib/print-options";
 import { layoutPrintOptions, parsePrintLayout } from "@/lib/print-layout";
+import { hasPrintablePages } from "@/lib/laid-out-document";
 
 const duration = 5 * 60_000;
 
@@ -36,11 +37,15 @@ export async function POST(request: Request) {
     if (!files.length || files.some((file) => !file.format || !file.path)) {
       throw new RequestError(409, "This order contains a file that needs to be uploaded as PDF, PNG or JPEG.");
     }
+    const included = await Promise.all(files.map((file, index) => layout ? hasPrintablePages(file, order.shopId, layout, index) : true));
+    const fileIndices = files.map((_, index) => index).filter((index) => included[index]);
+    if (!fileIndices.length) throw new RequestError(422, "Restore at least one page before printing.");
     const layoutToken = layout ? randomBytes(32).toString("hex") : null;
-    const data = await Promise.all(files.map(async (file, index): Promise<PrintDocument> => {
+    const data = await Promise.all(fileIndices.map(async (index, slot): Promise<PrintDocument> => {
+      const file = files[index];
       if (layoutToken) {
         const url = new URL("/api/print/layout", request.url);
-        url.search = new URLSearchParams({ attempt: id, token: layoutToken, file: String(index) }).toString();
+        url.search = new URLSearchParams({ attempt: id, token: layoutToken, file: String(slot) }).toString();
         return { type: "pixel", format: "pdf", flavor: "file", data: url.href };
       }
       return {
@@ -61,7 +66,7 @@ export async function POST(request: Request) {
       }
       tx.create(attemptRef, {
         orderId, uid: user.uid, shopId: order.shopId, printer, options, data,
-        ...(layout ? { layout, layoutToken } : {}),
+        ...(layout ? { layout, layoutToken, fileIndices } : {}),
         signed: 0, state: "active", expiresAt: new Date(expiresAt), createdAt: FieldValue.serverTimestamp(),
       });
       tx.update(ref, { printAttempt: { id, state: "active", expiresAt }, updatedAt: FieldValue.serverTimestamp() });

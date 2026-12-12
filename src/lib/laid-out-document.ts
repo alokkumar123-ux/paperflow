@@ -58,6 +58,24 @@ export async function layoutSourceResponse(file: OrderFile, shopId: string) {
   });
 }
 
+export async function hasPrintablePages(file: OrderFile, shopId: string, layout: PrintLayout, index: number) {
+  const edits = layout.edits?.[index];
+  if (!edits || !Object.values(edits).some((edit) => edit.removed)) return true;
+  if (file.format === "image") return !edits[1]?.removed;
+
+  let total = file.totalPages;
+  if (!total) {
+    const { original } = await checkedSource(file, shopId);
+    const [bytes] = await original.download();
+    try {
+      total = (await PDFDocument.load(bytes, { updateMetadata: false })).getPageCount();
+    } catch {
+      throw new RequestError(422, "PaperFlow could not read the PDF's page count.");
+    }
+  }
+  return getSelectedPageNumbers(file.pageRange, total).some((page) => !edits[page]?.removed);
+}
+
 export async function makeLaidOutDocument(file: OrderFile, shopId: string, layout: PrintLayout, preview = false, index = 0) {
   const { original, format } = await checkedSource(file, shopId);
   const [bytes] = await original.download();
@@ -87,7 +105,8 @@ export async function renderPrintLayout(
     }
     const total = source.getPageCount();
     if (!total) throw new RequestError(422, "This PDF has no pages.");
-    const selected = getSelectedPageNumbers(pageRange, total);
+    const selected = getSelectedPageNumbers(pageRange, total).filter((number) => !edits?.[number]?.removed);
+    if (!selected.length) throw new RequestError(422, "This file has no pages left to print.");
     for (const number of preview ? selected.slice(0, 1) : selected) {
       const page = source.getPage(number - 1);
       const sheet = addSheet();
@@ -114,6 +133,7 @@ export async function renderPrintLayout(
       });
     }
   } else {
+    if (edits?.[1]?.removed) throw new RequestError(422, "This file has no pages left to print.");
     let image;
     try {
       image = bytes[0] === 255 && bytes[1] === 216 ? await output.embedJpg(bytes) : await output.embedPng(bytes);

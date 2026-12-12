@@ -272,5 +272,42 @@ await result(await print.PATCH(request(ownerToken, {
   orderId: layoutOrderId, attemptId: layoutJob.id, submitted: 1, acknowledgement: "sent",
 }, "PATCH")));
 await result(await layoutRoute.GET(new Request(layoutUrl)), 404);
-console.log("PaperFlow emulator smoke test passed: roles, uploads, order pricing, settings, signed print, centred layouts, readiness and cleanup.");
+const removalSubmission = crypto.randomUUID();
+const removalFiles = ["first.pdf", "second.pdf"].map((name, index) => ({
+  name, path: `${uploadRoot}/${shopId}/${buyer.uid}/${removalSubmission}/${name}`,
+  pageRange: index === 0 ? "2" : "1,3",
+}));
+await Promise.all(removalFiles.map((file) => uploadBytes(ref(buyerClient.storage, file.path), content, { contentType: "application/pdf" })));
+const { orderId: removalOrderId } = await result(await create.POST(request(buyerToken, {
+  ...input, submissionId: removalSubmission, files: removalFiles,
+})));
+const removed = { removed: true } as const;
+const removalLayout = {
+  ...initialPrintLayout, edits: { 0: { 2: removed }, 1: { 1: removed, 3: { crop, frame } } },
+};
+assert.deepEqual(parsePrintLayout(removalLayout), removalLayout);
+assert.equal(parsePrintLayout({ ...initialPrintLayout, edits: { 0: { 1: { removed: "true" } } } }), null);
+await result(await print.POST(request(ownerToken, { orderId: removalOrderId, printer, layout: {
+  ...removalLayout, edits: { 0: { 2: removed }, 1: { 1: removed, 3: removed } },
+} })), 422);
+const removalJob = await result(await print.POST(request(ownerToken, { orderId: removalOrderId, printer, layout: removalLayout })));
+assert.equal(removalJob.data.length, 1);
+const removalUrl = new URL(removalJob.data[0].data);
+await result(await layoutRoute.GET(new Request(removalUrl)), 404);
+const removalSignature = await sign.POST(request(ownerToken, { shopId, attemptId: removalJob.id,
+  payload: JSON.stringify({ call: "print", params: { printer: { name: printer },
+    options: { ...qzDefaults, ...removalJob.options }, data: removalJob.data }, timestamp: Date.now() }),
+}));
+assert.equal(removalSignature.status, 200);
+const remaining = await layoutRoute.GET(new Request(removalUrl));
+assert.equal(remaining.status, 200);
+const remainingPdf = await PDFDocument.load(await remaining.arrayBuffer());
+assert.equal(remainingPdf.getPageCount(), 1);
+const expectedRemaining = await PDFDocument.load(await renderPrintLayout(content, "pdf", "3", {
+  ...initialPrintLayout, edits: { 0: { 3: { crop, frame } } },
+}));
+assert.deepEqual(transforms(remainingPdf, 0), transforms(expectedRemaining, 0));
+const [removalOriginal] = await adminStorage.bucket().file(removalFiles[1].path).download();
+assert.deepEqual(new Uint8Array(removalOriginal), content);
+console.log("PaperFlow emulator smoke test passed: roles, uploads, order pricing, settings, signed print, page removal, centred layouts, readiness and cleanup.");
 process.exit(0);
