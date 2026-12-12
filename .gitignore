@@ -50,3 +50,4 @@ service-account.json
 .temp_prints/
 temp_prints/
 PaperFlow-Client-Package/
+/public/vision-runtime/

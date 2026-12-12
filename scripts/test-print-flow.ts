@@ -343,5 +343,26 @@ assert.ok(Math.abs(imageRotation[0]) < 0.001 && Math.abs(imageRotation[3]) < 0.0
 assert.ok(imageRotation[1] > 0 && imageRotation[2] < 0);
 const [removalOriginal] = await adminStorage.bucket().file(removalFiles[1].path).download();
 assert.deepEqual(new Uint8Array(removalOriginal), content);
-console.log("PaperFlow emulator smoke test passed: roles, uploads, order pricing, settings, signed print, page removal, page rotation, pasted pages, centred layouts, readiness and cleanup.");
+const { personMaskSize, packPersonMask } = await import("../src/lib/person-mask");
+const { makePersonCutout } = await import("../src/lib/print-person-cutout");
+const { default: sharp } = await import("sharp");
+const { PDFName } = await import("pdf-lib");
+const personAlpha = Uint8Array.from({ length: personMaskSize ** 2 }, (_, pixel) => pixel % personMaskSize < personMaskSize / 2 ? 255 : 0);
+const backgroundMask = packPersonMask(personAlpha);
+const cutoutLayout = { ...initialPrintLayout, backgroundMasks: { 0: backgroundMask } };
+assert.deepEqual(parsePrintLayout(cutoutLayout), cutoutLayout);
+assert.equal(parsePrintLayout({ ...initialPrintLayout, backgroundMasks: { 0: "invalid" } }), null);
+const testPhoto = await sharp({ create: { width: 64, height: 48, channels: 3, background: "#d88c61" } }).jpeg().toBuffer();
+const cutout = await makePersonCutout(testPhoto, backgroundMask);
+assert.equal(cutout.width, 64);
+assert.equal(cutout.height, 48);
+const { data: rgba, info: cutoutInfo } = await sharp(cutout.png).raw().toBuffer({ resolveWithObject: true });
+assert.equal(cutoutInfo.channels, 4);
+assert.equal(rgba[3], 255);
+assert.equal(rgba[4 * 63 + 3], 0);
+const cutoutPdf = await PDFDocument.load(await renderPrintLayout(testPhoto, "image", "", cutoutLayout));
+assert.equal(cutoutPdf.getPageCount(), 1);
+assert.ok(cutoutPdf.context.enumerateIndirectObjects().some(([, object]) =>
+  object instanceof PDFRawStream && object.dict.has(PDFName.of("SMask"))));
+console.log("PaperFlow emulator smoke test passed: roles, uploads, order pricing, settings, signed print, page removal, page rotation, pasted pages, photo cutouts, centred layouts, readiness and cleanup.");
 process.exit(0);

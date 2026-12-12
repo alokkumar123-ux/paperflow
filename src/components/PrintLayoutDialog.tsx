@@ -2,7 +2,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { ChevronLeft, ChevronRight, ClipboardPaste, Copy, Loader2, Printer, RotateCcw, RotateCw, Trash2, Undo2, X } from "lucide-react";
+import { ChevronLeft, ChevronRight, ClipboardPaste, Copy, Loader2, Printer, RotateCcw, ScanFace, RotateCw, Trash2, Undo2, X } from "lucide-react";
 import type { PDFDocumentLoadingTask, PDFDocumentProxy, RenderTask } from "pdfjs-dist";
 import PrintLayoutSelection from "@/components/PrintLayoutSelection";
 import { authFetch } from "@/lib/auth-fetch";
@@ -69,6 +69,9 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
   const [clipboard, setClipboard] = useState<PageCopy>();
   const [selectedCopy, setSelectedCopy] = useState<number | null>(null);
   const [clipboardStatus, setClipboardStatus] = useState("");
+  const [cutouts, setCutouts] = useState<Record<number, { mask: string; url: string }>>({});
+  const [processingBackground, setProcessingBackground] = useState(false);
+  const [backgroundError, setBackgroundError] = useState("");
   const copyPreviews = useRef(new Map<string, Preview>());
   const dialog = useRef<HTMLDialogElement>(null);
   const area = useRef<HTMLDivElement>(null);
@@ -191,6 +194,9 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
   const copies = pageEdit?.copies ?? [];
   const activeCopy = selectedCopy === null ? undefined : copies[selectedCopy];
   const activeRotation = activeCopy?.rotation ?? (activeCopy ? 0 : rotation);
+  const backgroundFile = activeCopy?.file ?? index;
+  const photo = activeCopy ? copyPreviews.current.get(pagePreviewKey(activeCopy.file, activeCopy.page))?.blob : display?.blob;
+  const backgroundRemoved = !!layout.backgroundMasks?.[backgroundFile];
   const canCopy = !!(display && number && !removed && (activeCopy || frame));
   const totalCopies = Object.values(layout.edits ?? {}).reduce((total, pages) =>
     total + Object.values(pages).reduce((count, edit) => count + (edit.copies?.length ?? 0), 0), 0);
@@ -198,6 +204,46 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
   const boardWidth = mode === "crop" && display ? display.width : paper.width;
   const boardHeight = mode === "crop" && display ? display.height : paper.height;
   const previewColor = colorType === "grayscale" ? " grayscale" : "";
+
+  function withCutout(source: Preview, fileIndex: number): Preview {
+    const cutout = layout.backgroundMasks?.[fileIndex] && cutouts[fileIndex];
+    return cutout ? { ...source, url: cutout.url } : source;
+  }
+
+  function restoreBackground(fileIndex: number) {
+    setLayout((current) => {
+      const backgroundMasks = { ...current.backgroundMasks };
+      delete backgroundMasks[fileIndex];
+      return { ...current, backgroundMasks };
+    });
+    setBackgroundError("");
+  }
+
+  async function toggleBackground() {
+    if (!photo || processingBackground) return;
+    if (backgroundRemoved) {
+      restoreBackground(backgroundFile);
+      return;
+    }
+    setProcessingBackground(true);
+    setBackgroundError("");
+    try {
+      let cutout = cutouts[backgroundFile];
+      if (!cutout) {
+        const { removePersonBackground } = await import("@/lib/person-background");
+        cutout = await removePersonBackground(photo);
+      }
+      const { mask, url } = cutout;
+      setCutouts((current) => ({ ...current, [backgroundFile]: { mask, url } }));
+      setLayout((current) => ({ ...current, backgroundMasks: { ...current.backgroundMasks, [backgroundFile]: mask } }));
+    } catch (error) {
+      const message = error instanceof Error && error.message.startsWith("No clear person")
+        ? error.message : "Could not remove this photo's background. Try again in an up-to-date browser.";
+      setBackgroundError(message);
+    } finally {
+      setProcessingBackground(false);
+    }
+  }
 
   function editPage(edit: PageEdit) {
     if (!number) return;
@@ -280,6 +326,7 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
   function switchPage(next: number) {
     setPosition(next);
     setSelectedCopy(null);
+    setBackgroundError("");
   }
 
   function switchFile(next: number) {
@@ -356,7 +403,7 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
                   style={{ width: "min(" + (zoom * 100) + "cqw - 32px, (" + (zoom * 100) + "cqh - 32px) * " + (boardWidth / boardHeight) + ")", aspectRatio: boardWidth / boardHeight }}>
                   {mode === "crop" ? (
                     <div ref={area} className="absolute inset-0 overflow-hidden" key={"crop-" + index + "-" + number}>
-                      <img src={display.url} alt="" draggable={false} className={"pointer-events-none absolute inset-0 size-full" + previewColor} />
+                      <img src={withCutout(display, index).url} alt="" draggable={false} className={"pointer-events-none absolute inset-0 size-full" + previewColor} />
                       <PrintLayoutSelection area={area} rect={crop} label="crop area" shade onChange={(next) => editPage({ ...pageEdit, crop: next })} />
                     </div>
                   ) : (
@@ -366,7 +413,7 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
                         <PrintLayoutSelection area={area} rect={frame} label="page on paper" onRotate={rotatePage}
                           selected={selectedCopy === null} onSelect={() => setSelectedCopy(null)}
                           onChange={(next) => editPage({ ...pageEdit, frame: next })}>
-                          {layoutArtwork(display, crop, frame, rotation, paper, previewColor)}
+                          {layoutArtwork(withCutout(display, index), crop, frame, rotation, paper, previewColor)}
                         </PrintLayoutSelection>
                       ) : (
                         <p role="alert" className="p-4 text-center text-sm">This page is too large at actual size. Choose Fit and center or crop the page.</p>
@@ -379,7 +426,7 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
                             selected={selectedCopy === copyIndex} onSelect={() => setSelectedCopy(copyIndex)}
                             onChange={(next) => editCopy(copyIndex, { frame: next })}
                             onRotate={(delta) => rotateCopy(copyIndex, copy, source, delta)}>
-                            {layoutArtwork(source, copy.crop, copy.frame, copy.rotation ?? 0, paper, previewColor)}
+                            {layoutArtwork(withCutout(source, copy.file), copy.crop, copy.frame, copy.rotation ?? 0, paper, previewColor)}
                           </PrintLayoutSelection>
                         );
                       })}
@@ -408,7 +455,7 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
                 className="min-w-0 flex-1 rounded-lg border border-neutral-400 bg-white p-2">
                 {active.pages.map((page, i) => {
                   const edit = layout.edits?.[index]?.[page];
-                  return <option key={page} value={i}>Page {page}{edit?.removed ? " · Removed" : edit ? " · Edited" : ""}</option>;
+                  return <option key={page} value={i}>Page {page}{edit?.removed ? " · Removed" : edit || layout.backgroundMasks?.[index] ? " · Edited" : ""}</option>;
                 })}
               </select>
               <button type="button" aria-label="Next page" className={buttonClass} disabled={position >= active.pages.length - 1} onClick={() => switchPage(position + 1)}><ChevronRight size={16} /></button>
@@ -457,18 +504,32 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
                 onClick={removeCopy} className={buttonClass + " text-red-700"}><Trash2 size={16} /></button>
             </div>
           )}
+          {photo && !removed && (
+            <div className="space-y-2">
+              <button type="button" disabled={processingBackground} onClick={toggleBackground}
+                className={buttonClass + " flex w-full items-center justify-center gap-2"} aria-busy={processingBackground}>
+                {processingBackground ? <Loader2 size={16} className="animate-spin" /> : <ScanFace size={16} />}
+                {processingBackground ? "Removing background…" : backgroundRemoved ? "Restore background" : "Remove background"}
+              </button>
+              {backgroundError && <p role="alert" className="text-red-700">{backgroundError}</p>}
+            </div>
+          )}
           <p className="text-neutral-600">{mode === "crop"
             ? "Drag the handles around what you want to keep. Then choose Arrange to place the cropped page on the paper."
             : "Drag the page to move it, the edges to stretch it, or the round handle to rotate it."}</p>
           <div className="flex flex-wrap gap-2">
             {mode === "arrange" && <button type="button" className={buttonClass} disabled={removed || !!activeCopy || !pageEdit?.frame} onClick={() => editPage({ ...pageEdit, frame: undefined })}>Reset placement</button>}
-            <button type="button" className={buttonClass} disabled={removed || !pageEdit} onClick={() => { editPage({}); setSelectedCopy(null); }}>Reset page</button>
+            <button type="button" className={buttonClass} disabled={removed || processingBackground || (!pageEdit && !layout.backgroundMasks?.[index])} onClick={() => {
+              editPage({});
+              if (layout.backgroundMasks?.[index]) restoreBackground(index);
+              setSelectedCopy(null);
+            }}>Reset page</button>
           </div>
         </div>
       </div>
       <footer className="flex shrink-0 flex-wrap justify-end gap-2 border-t border-neutral-200 px-3 py-2 md:px-5">
         <button type="button" onClick={() => onPrint(undefined, colorType)} className="rounded-lg border border-neutral-800 px-4 py-2 text-sm font-bold">Print original</button>
-        <button type="button" onClick={() => onPrint(layout, colorType)} disabled={!hasPagesToPrint || (!removed && (!display || !frame))}
+        <button type="button" onClick={() => onPrint(layout, colorType)} disabled={processingBackground || !hasPagesToPrint || (!removed && (!display || !frame))}
           className="flex items-center gap-2 rounded-lg bg-neutral-900 px-4 py-2 text-sm font-bold text-white disabled:opacity-50">
           <Printer size={16} /> Print with layout
         </button>

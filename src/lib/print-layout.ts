@@ -1,5 +1,6 @@
 
 import { maxFiles } from "@/lib/collections";
+import { isPersonMask } from "@/lib/person-mask";
 
 export const paperSizes = {
   A4: { width: 210, height: 297 },
@@ -35,6 +36,7 @@ export interface PrintLayout {
   scale: "fit" | "actual";
   trim?: Trims;
   edits?: Record<number, Record<number, PageEdit>>;
+  backgroundMasks?: Record<number, string>;
 }
 
 export const initialPrintLayout: PrintLayout = { paper: "A4", orientation: "portrait", scale: "fit" };
@@ -72,7 +74,7 @@ function parseCopy(input: unknown): PageCopy | null {
 
 export function parsePrintLayout(input: unknown): PrintLayout | null {
   if (!record(input)) return null;
-  const { paper, orientation, scale, trim, edits } = input;
+  const { paper, orientation, scale, trim, edits, backgroundMasks } = input;
   if (paper !== "A4" && paper !== "A5" && paper !== "Letter") return null;
   if (orientation !== "portrait" && orientation !== "landscape") return null;
   if (scale !== "fit" && scale !== "actual") return null;
@@ -85,6 +87,15 @@ export function parsePrintLayout(input: unknown): PrintLayout | null {
         ![left, top, right, bottom].every((edge) => Number.isInteger(edge) && edge >= 0 && edge <= 80) ||
         left + right > 90 || top + bottom > 90) return null;
     layout.trim = { left, top, right, bottom };
+  }
+  if (backgroundMasks !== undefined) {
+    if (!record(backgroundMasks)) return null;
+    const masks: Record<number, string> = {};
+    for (const [index, mask] of Object.entries(backgroundMasks)) {
+      if (!/^(0|[1-9]\d*)$/.test(index) || Number(index) >= maxFiles || !isPersonMask(mask)) return null;
+      masks[Number(index)] = mask;
+    }
+    layout.backgroundMasks = masks;
   }
   if (edits === undefined) return layout;
   if (!record(edits)) return null;

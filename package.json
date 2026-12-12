@@ -3,12 +3,13 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "dev": "next dev",
-    "build": "next build",
+    "dev": "bun scripts/prepare-vision-runtime.ts && next dev",
+    "build": "bun scripts/prepare-vision-runtime.ts && next build",
     "start": "next start",
     "test:print": "bun scripts/test-print-flow.ts"
   },
   "dependencies": {
+    "@mediapipe/tasks-vision": "1.4.0",
     "firebase": "^13.3.0",
     "firebase-admin": "^14.5.1",
     "ip-address": "10.7.7",
@@ -21,7 +22,8 @@
     "qrcode.react": "^4.2.0",
     "qz-tray": "2.3.0",
     "react": "19.3.0",
-    "react-dom": "19.3.0"
+    "react-dom": "19.3.0",
+    "sharp": "0.35.5"
   },
   "devDependencies": {
     "@tailwindcss/turbopack": "4.3.3",

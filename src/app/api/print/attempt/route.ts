@@ -40,6 +40,9 @@ export async function POST(request: Request) {
     if (!files.length || files.some((file) => !file.format || !file.path)) {
       throw new RequestError(409, "This order contains a file that needs to be uploaded as PDF, PNG or JPEG.");
     }
+    if (Object.keys(layout?.backgroundMasks ?? {}).some((index) => files[Number(index)]?.format !== "image")) {
+      throw new RequestError(400, "Background removal is available for photos.");
+    }
     const included = await Promise.all(files.map((file, index) => layout ? hasPrintablePages(file, order.shopId, layout, index) : true));
     const fileIndices = files.map((_, index) => index).filter((index) => included[index]);
     if (!fileIndices.length) throw new RequestError(422, "Restore at least one page before printing.");

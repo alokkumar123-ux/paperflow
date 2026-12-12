@@ -4,6 +4,7 @@ import { maxFileBytes } from "@/lib/collections";
 import { orderFiles, shopObject } from "@/lib/order-files";
 import { centredFrame, fullPage, margin, paperGeometry, rotatedPage, type PageEdit, type PageRect, type PrintLayout } from "@/lib/print-layout";
 import { RequestError } from "@/lib/server-access";
+import { makePersonCutout } from "@/lib/print-person-cutout";
 import { getSelectedPageNumbers } from "@/lib/utils";
 
 type OrderFile = ReturnType<typeof orderFiles>[number];
@@ -117,12 +118,21 @@ export async function renderPrintLayout(
     : fullPage;
   const embeddedPages = new WeakMap<PDFPage, Map<string, PDFEmbeddedPage>>();
 
-  async function loadSource(source: LayoutSource) {
+  async function loadSource(source: LayoutSource, fileIndex: number) {
     if (source.format === "image") {
+      const mask = layout.backgroundMasks?.[fileIndex];
+      if (mask) {
+        try {
+          const { png, width, height } = await makePersonCutout(source.bytes, mask);
+          return { image: await output.embedPng(png), width, height, selected: [1] } as const;
+        } catch {
+          throw new RequestError(422, "PaperFlow could not prepare the photo cutout. Restore its background and try again.");
+        }
+      }
       try {
         const image = source.bytes[0] === 255 && source.bytes[1] === 216
           ? await output.embedJpg(source.bytes) : await output.embedPng(source.bytes);
-        return { image, selected: [1] } as const;
+        return { image, width: image.width, height: image.height, selected: [1] } as const;
       } catch {
         throw new RequestError(422, "Print layout supports PNG and JPEG images. Use the original layout for other formats.");
       }
@@ -175,7 +185,8 @@ export async function renderPrintLayout(
       const pointsPerPixel = 72 / 300;
       const crop = cropBox({ x: 0, y: 0, width: image.width, height: image.height }, region, 0);
       const sourceWidth = crop.right - crop.left, sourceHeight = crop.top - crop.bottom;
-      const placed = placePage(sheet, sourceWidth * pointsPerPixel, sourceHeight * pointsPerPixel, layout, edit);
+      const placed = placePage(sheet, sourceWidth / image.width * source.width * pointsPerPixel,
+        sourceHeight / image.height * source.height * pointsPerPixel, layout, edit);
       const scaleX = placed.width / sourceWidth, scaleY = placed.height / sourceHeight;
       sheet.pushOperators(pushGraphicsState(), rectangle(placed.x, placed.y, placed.width, placed.height), clip(), endPath());
       sheet.drawImage(image, { x: placed.x - crop.left * scaleX, y: placed.y - crop.bottom * scaleY,
@@ -185,7 +196,7 @@ export async function renderPrintLayout(
     if (edit?.rotation) sheet.pushOperators(popGraphicsState());
   }
 
-  const source = await loadSource({ bytes, format, pageRange });
+  const source = await loadSource({ bytes, format, pageRange }, index);
   const sources = new Map([[index, source]]);
   const selected = source.selected.filter((number) => !edits?.[number]?.removed);
   if (!selected.length) throw new RequestError(422, "This file has no pages left to print.");
@@ -197,7 +208,7 @@ export async function renderPrintLayout(
       let copiedSource = sources.get(copy.file);
       if (!copiedSource) {
         if (!readCopySource) throw new RequestError(422, "The copied page's file is unavailable.");
-        copiedSource = await loadSource(await readCopySource(copy.file));
+        copiedSource = await loadSource(await readCopySource(copy.file), copy.file);
         sources.set(copy.file, copiedSource);
       }
       if (!copiedSource.selected.some((page) => page === copy.page)) {
