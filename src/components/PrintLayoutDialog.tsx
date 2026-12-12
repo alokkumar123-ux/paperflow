@@ -152,17 +152,17 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
 
   return (
     <dialog ref={dialog} aria-labelledby="print-layout-title" onCancel={onClose}
-      className="m-auto max-h-[94dvh] w-[min(1120px,calc(100%-24px))] overflow-auto rounded-2xl border-2 border-black bg-white p-0 text-neutral-900 shadow-[6px_6px_0px_#191919] backdrop:bg-black/60">
-      <header className="flex items-start justify-between gap-4 border-b border-neutral-200 px-5 py-4">
+      className="m-auto h-[calc(100dvh-16px)] max-h-none w-[calc(100%-16px)] max-w-none flex-col overflow-hidden rounded-xl border-2 border-black bg-white p-0 text-neutral-900 shadow-[4px_4px_0px_#191919] backdrop:bg-black/60 open:flex">
+      <header className="flex shrink-0 items-center justify-between gap-4 border-b border-neutral-200 px-4 py-2 md:px-5">
         <div>
           <h2 id="print-layout-title" className="text-lg font-black">Print layout</h2>
           <p className="mt-1 text-sm text-neutral-600">{ticketNumber} · {jobSummary}</p>
         </div>
         <button type="button" aria-label="Close print layout" onClick={onClose} className="rounded p-2 hover:bg-neutral-100"><X size={18} /></button>
       </header>
-      <div className="grid gap-5 p-5 md:grid-cols-[minmax(0,1fr)_minmax(220px,258px)]">
-        <div className="min-w-0 space-y-2">
-          <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
+      <div className="grid min-h-0 flex-1 gap-3 overflow-y-auto p-3 md:grid-cols-[minmax(0,1fr)_258px] md:grid-rows-[minmax(0,1fr)] md:overflow-hidden">
+        <div className="flex min-w-0 flex-col gap-2 md:min-h-0">
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 text-sm">
             <div className="flex gap-1 rounded-lg bg-neutral-100 p-1" role="group" aria-label="Editing tool">
               {(["crop", "arrange"] as const).map((tool) => (
                 <button key={tool} type="button" aria-pressed={mode === tool} onClick={() => setMode(tool)}
@@ -175,7 +175,7 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
               </select>
             </label>
           </div>
-          <div className="h-[min(53dvh,560px)] min-h-[260px] overflow-auto rounded-xl border border-neutral-200 bg-neutral-100 [container-type:size]" aria-busy={!display && !error}>
+          <div className="h-[48dvh] min-h-[220px] shrink-0 overflow-auto rounded-xl border border-neutral-200 bg-neutral-100 [container-type:size] md:h-auto md:min-h-0 md:flex-1" aria-busy={!display && !error}>
             {display ? (
               <div className="grid min-h-full min-w-full place-items-center p-4" style={{ width: zoom * 100 + "%", height: zoom * 100 + "%" }}>
                 <div className="relative bg-white shadow-md"
@@ -210,7 +210,7 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
             )}
           </div>
         </div>
-        <div className="space-y-4 text-sm">
+        <div className="min-w-0 space-y-4 text-sm md:overflow-y-auto md:pr-2">
           {files.length > 1 && <label className="block font-bold">File
             <select value={index} onChange={(event) => switchFile(Number(event.target.value))} className={selectClass}>
               {files.map((name, i) => <option key={i} value={i}>{name}</option>)}
@@ -253,7 +253,7 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
           </div>
         </div>
       </div>
-      <footer className="flex flex-wrap justify-end gap-2 border-t border-neutral-200 p-5">
+      <footer className="flex shrink-0 flex-wrap justify-end gap-2 border-t border-neutral-200 px-3 py-2 md:px-5">
         <button type="button" onClick={() => onPrint()} className="rounded-lg border border-neutral-800 px-4 py-2 text-sm font-bold">Print original</button>
         <button type="button" onClick={() => onPrint(layout)} disabled={!display || !frame}
           className="flex items-center gap-2 rounded-lg bg-neutral-900 px-4 py-2 text-sm font-bold text-white disabled:opacity-50">
