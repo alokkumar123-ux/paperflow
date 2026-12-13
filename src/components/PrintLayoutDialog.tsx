@@ -8,7 +8,7 @@ import PrintLayoutSelection from "@/components/PrintLayoutSelection";
 import PersonMaskBrush from "@/components/PersonMaskBrush";
 import PhotoBackgroundTools from "@/components/PhotoBackgroundTools";
 import { runCutoutWorker } from "@/lib/cutout-client";
-import { cutoutModeLabels, type CutoutMode, type CutoutProgress } from "@/lib/cutout-models";
+import { type CutoutMode, type CutoutProgress } from "@/lib/cutout-models";
 import { encodePhotoBackground, photoDataUrl, preparePhoto } from "@/lib/photo-export-client";
 import { authFetch } from "@/lib/auth-fetch";
 import { centreRotatedFrame, centredFrame, fullPage, initialPrintLayout, margin, maxPageCopies, paperGeometry, paperSizes, rotatedPage, type PageCopy, type PageEdit, type PageRect, type PrintLayout } from "@/lib/print-layout";
@@ -266,9 +266,9 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
     try {
       let mask: string | undefined;
       let model = "MediaPipe · Quick";
-      if (cutoutMode !== "quick") {
+      if (cutoutMode === "hd") {
         try {
-          const result = await runCutoutWorker(photo, cutoutMode, signal, (progress, notice) => {
+          const result = await runCutoutWorker(photo, signal, (progress, notice) => {
             setCutoutProgress(progress);
             if (notice) setCutoutNotice(notice);
           });
@@ -278,7 +278,7 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
         } catch (error) {
           signal.throwIfAborted();
           const detail = error instanceof Error ? error.message : "The selected model failed.";
-          setCutoutNotice(cutoutModeLabels[cutoutMode] + " is unavailable. Using Quick. " + detail);
+          setCutoutNotice("HD is unavailable. Using Quick. " + detail);
         }
       }
       signal.throwIfAborted();

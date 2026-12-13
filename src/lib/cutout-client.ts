@@ -1,5 +1,5 @@
 
-import type { CutoutMode, CutoutProgress, CutoutWorkerReply } from "@/lib/cutout-models";
+import type { CutoutProgress, CutoutWorkerReply } from "@/lib/cutout-models";
 
 export type CutoutProgressListener = (progress: CutoutProgress, notice?: string) => void;
 type WorkerResult = Extract<CutoutWorkerReply, { type: "result" }>;
@@ -11,7 +11,7 @@ function closeWorker() {
   worker = undefined;
 }
 
-export function runCutoutWorker(photo: Blob, mode: CutoutMode, signal: AbortSignal, onProgress: CutoutProgressListener) {
+export function runCutoutWorker(photo: Blob, signal: AbortSignal, onProgress: CutoutProgressListener) {
   return new Promise<WorkerResult>((resolve, reject) => {
     signal.throwIfAborted();
     if (!("OffscreenCanvas" in window)) throw new Error("Canvas workers are unavailable.");
@@ -54,6 +54,6 @@ export function runCutoutWorker(photo: Blob, mode: CutoutMode, signal: AbortSign
     signal.addEventListener("abort", cancel, { once: true });
     active.addEventListener("message", receive);
     active.addEventListener("error", fail);
-    active.postMessage({ photo, mode });
+    active.postMessage({ photo });
   });
 }

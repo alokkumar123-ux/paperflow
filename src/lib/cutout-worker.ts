@@ -1,7 +1,7 @@
 
 import type * as Ort from "onnxruntime-web";
 import { renderPhoto } from "./photo-composite";
-import { cutoutModels, type CutoutMode, type CutoutModel, type CutoutWorkerReply } from "./cutout-models";
+import { cutoutModels, type CutoutModel, type CutoutWorkerReply } from "./cutout-models";
 import { guideAlpha, removeSmallIslands } from "./cutout-refinement";
 import { packHdMask } from "./person-mask";
 
@@ -82,8 +82,8 @@ async function infer(photo: Blob, model: CutoutModel) {
     const pixels = context.getImageData(0, 0, size, size).data;
     const area = size ** 2;
     const data = new Float32Array(area * 3);
-    const mean = model.logits ? [0.485, 0.456, 0.406] : [0.5, 0.5, 0.5];
-    const deviation = model.logits ? [0.229, 0.224, 0.225] : [0.5, 0.5, 0.5];
+    const mean = [0.485, 0.456, 0.406];
+    const deviation = [0.229, 0.224, 0.225];
     for (let c = 0; c < 3; c++) for (let i = 0; i < area; i++) data[c * area + i] = (pixels[i * 4 + c] / 255 - mean[c]) / deviation[c];
     const tensor = new ort.Tensor("float32", data, [1, 3, size, size]);
     const start = performance.now();
@@ -101,7 +101,7 @@ async function infer(photo: Blob, model: CutoutModel) {
       if (!(logits instanceof Float32Array) || logits.length !== area) throw new Error("The model returned an unexpected alpha mask.");
       const matte = context.createImageData(size, size);
       for (let i = 0; i < area; i++) {
-        const alpha = model.logits ? 1 / (1 + Math.exp(-logits[i])) : logits[i];
+        const alpha = 1 / (1 + Math.exp(-logits[i]));
         matte.data[i * 4 + 3] = 255 * Math.min(1, Math.max(0, alpha));
       }
       context.putImageData(matte, 0, 0);
@@ -129,7 +129,7 @@ async function infer(photo: Blob, model: CutoutModel) {
   }
 }
 
-self.onmessage = async (event: MessageEvent<{ photo: Blob; mode: CutoutMode } |
+self.onmessage = async (event: MessageEvent<{ photo: Blob } |
   { photo: Blob; mask: string; background: string; format: "image/png" | "image/jpeg"; maxEdge?: number }>) => {
   if ("mask" in event.data) {
     const { photo, mask, background, format, maxEdge } = event.data;
@@ -140,18 +140,18 @@ self.onmessage = async (event: MessageEvent<{ photo: Blob; mode: CutoutMode } |
     }
     return;
   }
-  const { photo, mode } = event.data;
+  const { photo } = event.data;
   let notice: string | undefined;
   try {
     const capabilities = navigator as Navigator & {
       deviceMemory?: number;
       gpu?: { requestAdapter(): Promise<{ features: Set<string>; limits: { maxStorageBufferBindingSize: number } } | null> };
     };
-    const adapter = mode === "hd" ? await capabilities.gpu?.requestAdapter().catch(() => null) : null;
+    const adapter = await capabilities.gpu?.requestAdapter().catch(() => null);
     const gpu = !!adapter?.features.has("shader-f16") && adapter.limits.maxStorageBufferBindingSize >= 128 * 1024 ** 2;
-    const options = mode === "portrait" ? [cutoutModels.portrait]
-      : [...(gpu ? [cutoutModels.hdGpu] : []), ...(capabilities.deviceMemory !== undefined && capabilities.deviceMemory <= 2 ? [] : [cutoutModels.hdCpu])];
-    if (!gpu && mode === "hd" && options.length) {
+    const cpu = capabilities.deviceMemory === undefined || capabilities.deviceMemory > 2;
+    const options = [...(gpu ? [cutoutModels.hdGpu] : []), ...(cpu ? [cutoutModels.hdCpu] : [])];
+    if (!gpu && cpu) {
       notice = "WebGPU is unavailable. HD will use the 512 px CPU model.";
       status("Preparing HD on CPU", undefined, notice);
     }
@@ -163,7 +163,7 @@ self.onmessage = async (event: MessageEvent<{ photo: Blob; mode: CutoutMode } |
       } catch (error) {
         if (current) await current.session.release().catch(() => {});
         current = undefined;
-        if (model.provider === "webgpu") {
+        if (model.provider === "webgpu" && cpu) {
           console.warn("PaperFlow WebGPU inference failed:", error instanceof Error ? error.message : "Unknown error");
           notice = "WebGPU could not complete HD. Switching to the 512 px CPU model.";
           status("Switching to HD on CPU", undefined, notice);
