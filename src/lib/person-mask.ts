@@ -1,15 +1,27 @@
 
+import { deflateSync, inflateSync } from "fflate";
+
 export const personMaskSize = 256;
+export const hdMaskSize = 512;
+const hdPrefix = "v3:";
+const fullPrefix = "v4:";
+const maxHdLength = 210_000;
 const legacyMaskSize = 128;
 const encodedLength = (size: number) => Math.ceil(size ** 2 / 6) * 4;
 
 export function maskSize(mask: string) {
+  if (mask.startsWith(fullPrefix)) return 1024;
+  if (mask.startsWith(hdPrefix)) return hdMaskSize;
   return mask.length === encodedLength(legacyMaskSize) ? legacyMaskSize : personMaskSize;
 }
 
 export function isPersonMask(input: unknown): input is string {
-  return typeof input === "string" &&
-    (input.length === encodedLength(legacyMaskSize) || input.length === encodedLength(personMaskSize)) &&
+  if (typeof input !== "string") return false;
+  if (input.startsWith(hdPrefix) || input.startsWith(fullPrefix)) {
+    if (input.length > maxHdLength || !/^[A-Za-z0-9+/]+={0,2}$/.test(input.slice(hdPrefix.length))) return false;
+    try { return unpackPersonMask(input).length === maskSize(input) ** 2; } catch { return false; }
+  }
+  return (input.length === encodedLength(legacyMaskSize) || input.length === encodedLength(personMaskSize)) &&
     input.endsWith("=") && /^[A-Za-z0-9+/]+=$/.test(input);
 }
 
@@ -22,7 +34,34 @@ export function packPersonMask(alpha: Uint8Array) {
   return btoa(packed);
 }
 
+function binaryOf(encoded: Uint8Array) {
+  let binary = "";
+  for (let i = 0; i < encoded.length; i += 8192) binary += String.fromCharCode(...encoded.subarray(i, i + 8192));
+  return binary;
+}
+
+export function packHdMask(alpha: Uint8Array) {
+  const encoded = deflateSync(alpha, { level: 4 });
+  const isFull = alpha.length === 1024 ** 2;
+  if (isFull && 3 + Math.ceil(encoded.length / 3) * 4 > maxHdLength) {
+    const smaller = new Uint8Array(hdMaskSize ** 2);
+    for (let y = 0; y < hdMaskSize; y++) for (let x = 0; x < hdMaskSize; x++) {
+      const index = 2 * y * 1024 + 2 * x;
+      smaller[y * hdMaskSize + x] = Math.round((alpha[index] + alpha[index + 1] + alpha[index + 1024] + alpha[index + 1025]) / 4);
+    }
+    return packHdMask(smaller);
+  }
+  if (!isFull && 3 + Math.ceil(encoded.length / 3) * 4 > maxHdLength) {
+    return hdPrefix + btoa(binaryOf(deflateSync(Uint8Array.from(alpha, (value) => Math.round(value / 17) * 17), { level: 4 })));
+  }
+  return (isFull ? fullPrefix : hdPrefix) + btoa(binaryOf(encoded));
+}
+
 export function unpackPersonMask(mask: string) {
+  if (mask.startsWith(hdPrefix) || mask.startsWith(fullPrefix)) {
+    const data = Uint8Array.from(atob(mask.slice(hdPrefix.length)), (character) => character.charCodeAt(0));
+    return inflateSync(data, { out: new Uint8Array(maskSize(mask) ** 2) });
+  }
   const packed = atob(mask);
   const alpha = new Uint8Array(packed.length * 2);
   for (let i = 0; i < packed.length; i++) {

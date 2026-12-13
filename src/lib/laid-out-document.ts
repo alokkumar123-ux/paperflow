@@ -123,7 +123,7 @@ export async function renderPrintLayout(
       const mask = layout.backgroundMasks?.[fileIndex];
       if (mask) {
         try {
-          const { png, width, height } = await makePersonCutout(source.bytes, mask);
+          const { png, width, height } = await makePersonCutout(source.bytes, mask, layout.photoBackgrounds?.[fileIndex]);
           return { image: await output.embedPng(png), width, height, selected: [1] } as const;
         } catch {
           throw new RequestError(422, "PaperFlow could not prepare the photo cutout. Restore its background and try again.");

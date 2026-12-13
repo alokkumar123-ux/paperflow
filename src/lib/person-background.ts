@@ -77,12 +77,7 @@ export function drawPersonCutout(context: CanvasRenderingContext2D, image: Image
 export async function removePersonBackground(photo: Blob) {
   const image = await createImageBitmap(photo);
   try {
-    const mask = segmentPerson(await loadSegmenter(), image);
-    const stencil = makeMaskCanvas(mask);
-    const scale = Math.min(1, 1600 / Math.max(image.width, image.height));
-    const preview = photoCanvas(Math.max(1, Math.round(image.width * scale)), Math.max(1, Math.round(image.height * scale)));
-    drawPersonCutout(preview.context, image, stencil.element);
-    return { mask, url: preview.element.toDataURL("image/png") };
+    return segmentPerson(await loadSegmenter(), image);
   } finally {
     image.close();
   }

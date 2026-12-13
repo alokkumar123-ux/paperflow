@@ -101,7 +101,11 @@ export async function PATCH(request: Request) {
       const state = acknowledgement === "sent" && submitted === job.data.length ? "sent" :
         job.signed > 0 ? "unknown" : "failed";
       tx.update(attempt, { state, submitted, finishedAt: FieldValue.serverTimestamp(),
-        data: FieldValue.delete(), layoutToken: FieldValue.delete() });
+        data: FieldValue.delete(), layoutToken: FieldValue.delete(),
+        ...(job.layout?.backgroundMasks && {
+          "layout.backgroundMasks": FieldValue.delete(), "layout.photoBackgrounds": FieldValue.delete(),
+        }),
+      });
       tx.update(ref, {
         printAttempt: { id: attemptId, state, submitted, expiresAt: current.printAttempt.expiresAt },
         ...(state === "sent" ? { status: "printing" } : {}), updatedAt: FieldValue.serverTimestamp(),

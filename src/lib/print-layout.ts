@@ -1,5 +1,6 @@
 
 import { maxFiles } from "@/lib/collections";
+import { isPhotoBackground } from "@/lib/photo-background";
 import { isPersonMask } from "@/lib/person-mask";
 
 export const paperSizes = {
@@ -37,6 +38,7 @@ export interface PrintLayout {
   trim?: Trims;
   edits?: Record<number, Record<number, PageEdit>>;
   backgroundMasks?: Record<number, string>;
+  photoBackgrounds?: Record<number, string>;
 }
 
 export const initialPrintLayout: PrintLayout = { paper: "A4", orientation: "portrait", scale: "fit" };
@@ -74,7 +76,7 @@ function parseCopy(input: unknown): PageCopy | null {
 
 export function parsePrintLayout(input: unknown): PrintLayout | null {
   if (!record(input)) return null;
-  const { paper, orientation, scale, trim, edits, backgroundMasks } = input;
+  const { paper, orientation, scale, trim, edits, backgroundMasks, photoBackgrounds } = input;
   if (paper !== "A4" && paper !== "A5" && paper !== "Letter") return null;
   if (orientation !== "portrait" && orientation !== "landscape") return null;
   if (scale !== "fit" && scale !== "actual") return null;
@@ -91,11 +93,23 @@ export function parsePrintLayout(input: unknown): PrintLayout | null {
   if (backgroundMasks !== undefined) {
     if (!record(backgroundMasks)) return null;
     const masks: Record<number, string> = {};
+    let maskBytes = 0;
     for (const [index, mask] of Object.entries(backgroundMasks)) {
-      if (!/^(0|[1-9]\d*)$/.test(index) || Number(index) >= maxFiles || !isPersonMask(mask)) return null;
+      if (!/^(0|[1-9]\d*)$/.test(index) || Number(index) >= maxFiles || !isPersonMask(mask) || (maskBytes += mask.length) > 440_000) return null;
       masks[Number(index)] = mask;
     }
     layout.backgroundMasks = masks;
+  }
+  if (photoBackgrounds !== undefined) {
+    if (!record(photoBackgrounds)) return null;
+    const backgrounds: Record<number, string> = {};
+    let total = 0;
+    for (const [index, background] of Object.entries(photoBackgrounds)) {
+      if (!/^(0|[1-9]\d*)$/.test(index) || !layout.backgroundMasks?.[Number(index)] ||
+          !isPhotoBackground(background) || (total += background.length) > 180_000) return null;
+      backgrounds[Number(index)] = background;
+    }
+    layout.photoBackgrounds = backgrounds;
   }
   if (edits === undefined) return layout;
   if (!record(edits)) return null;

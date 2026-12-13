@@ -2,10 +2,14 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { ChevronLeft, ChevronRight, ClipboardPaste, Copy, Loader2, Printer, RotateCcw, ScanFace, RotateCw, Trash2, Undo2, X } from "lucide-react";
+import { ChevronLeft, ChevronRight, ClipboardPaste, Copy, Loader2, Printer, RotateCcw, RotateCw, Trash2, Undo2, X } from "lucide-react";
 import type { PDFDocumentLoadingTask, PDFDocumentProxy, RenderTask } from "pdfjs-dist";
 import PrintLayoutSelection from "@/components/PrintLayoutSelection";
 import PersonMaskBrush from "@/components/PersonMaskBrush";
+import PhotoBackgroundTools from "@/components/PhotoBackgroundTools";
+import { runCutoutWorker } from "@/lib/cutout-client";
+import { cutoutModeLabels, type CutoutMode, type CutoutProgress } from "@/lib/cutout-models";
+import { encodePhotoBackground, photoDataUrl, preparePhoto } from "@/lib/photo-export-client";
 import { authFetch } from "@/lib/auth-fetch";
 import { centreRotatedFrame, centredFrame, fullPage, initialPrintLayout, margin, maxPageCopies, paperGeometry, paperSizes, rotatedPage, type PageCopy, type PageEdit, type PageRect, type PrintLayout } from "@/lib/print-layout";
 import type { PrintOptions } from "@/lib/print-options";
@@ -70,10 +74,15 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
   const [clipboard, setClipboard] = useState<PageCopy>();
   const [selectedCopy, setSelectedCopy] = useState<number | null>(null);
   const [clipboardStatus, setClipboardStatus] = useState("");
-  const [cutouts, setCutouts] = useState<Record<number, { mask: string; url: string }>>({});
+  const [cutouts, setCutouts] = useState<Record<number, { mask: string; url: string; automatic: string; model: string }>>({});
   const [processingBackground, setProcessingBackground] = useState(false);
   const [backgroundError, setBackgroundError] = useState("");
-  const [refinement, setRefinement] = useState<{ file: number; photo: Blob; mask: string }>();
+  const [cutoutProgress, setCutoutProgress] = useState<CutoutProgress>();
+  const [cutoutNotice, setCutoutNotice] = useState("");
+  const [cutoutMode, setCutoutMode] = useState<CutoutMode>("hd");
+  const [comparePhoto, setComparePhoto] = useState<number>();
+  const currentCutout = useRef<AbortController | null>(null);
+  const [refinement, setRefinement] = useState<{ file: number; photo: Blob; mask: string; automatic: string }>();
   const copyPreviews = useRef(new Map<string, Preview>());
   const dialog = useRef<HTMLDialogElement>(null);
   const area = useRef<HTMLDivElement>(null);
@@ -84,6 +93,7 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
     const previews = copyPreviews.current;
     return () => {
       element?.close();
+      currentCutout.current?.abort();
       for (const copy of previews.values()) {
         if (copy.blob) URL.revokeObjectURL(copy.url);
       }
@@ -199,6 +209,9 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
   const backgroundFile = activeCopy?.file ?? index;
   const photo = activeCopy ? copyPreviews.current.get(pagePreviewKey(activeCopy.file, activeCopy.page))?.blob : display?.blob;
   const backgroundMask = layout.backgroundMasks?.[backgroundFile];
+  const photoBackground = layout.photoBackgrounds?.[backgroundFile] ?? "";
+  const photoFrame = activeCopy?.frame ?? frame;
+  const printableMm = { width: (paper.width - 2 * margin) * 25.4 / 72, height: (paper.height - 2 * margin) * 25.4 / 72 };
   const canCopy = !!(display && number && !removed && (activeCopy || frame));
   const totalCopies = Object.values(layout.edits ?? {}).reduce((total, pages) =>
     total + Object.values(pages).reduce((count, edit) => count + (edit.copies?.length ?? 0), 0), 0);
@@ -209,45 +222,119 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
 
   function withCutout(source: Preview, fileIndex: number): Preview {
     const cutout = layout.backgroundMasks?.[fileIndex] && cutouts[fileIndex];
-    return cutout ? { ...source, url: cutout.url } : source;
+    return cutout && comparePhoto !== fileIndex ? { ...source, url: cutout.url } : source;
   }
 
   function restoreBackground(fileIndex: number) {
     setLayout((current) => {
       const backgroundMasks = { ...current.backgroundMasks };
       delete backgroundMasks[fileIndex];
-      return { ...current, backgroundMasks };
+      const photoBackgrounds = { ...current.photoBackgrounds };
+      delete photoBackgrounds[fileIndex];
+      return { ...current, backgroundMasks, photoBackgrounds };
     });
     setBackgroundError("");
   }
 
-  function saveCutout(fileIndex: number, cutout: { mask: string; url: string }) {
-    setCutouts((current) => ({ ...current, [fileIndex]: cutout }));
-    setLayout((current) => ({ ...current, backgroundMasks: { ...current.backgroundMasks, [fileIndex]: cutout.mask } }));
+  async function saveCutout(fileIndex: number, input: Blob, mask: string, background: string,
+    automatic: string, model: string, signal?: AbortSignal) {
+    const otherMasks = Object.entries(layout.backgroundMasks ?? {}).reduce((sum, [file, data]) =>
+      sum + (Number(file) === fileIndex ? 0 : data.length), 0);
+    if (otherMasks + mask.length > 440_000) throw new Error("This order has reached its cutout size limit.");
+    const preview = await preparePhoto(input, mask, background, "image/png", 1600);
+    const url = await photoDataUrl(preview);
+    signal?.throwIfAborted();
+    setCutouts((current) => ({ ...current, [fileIndex]: { mask, url, automatic, model } }));
+    setLayout((current) => {
+      const photoBackgrounds = { ...current.photoBackgrounds };
+      if (background) photoBackgrounds[fileIndex] = background;
+      else delete photoBackgrounds[fileIndex];
+      return { ...current, photoBackgrounds, backgroundMasks: { ...current.backgroundMasks, [fileIndex]: mask } };
+    });
+    setComparePhoto(undefined);
   }
 
-  async function toggleBackground() {
+  async function runBackgroundRemoval() {
     if (!photo || processingBackground) return;
-    if (backgroundMask) {
-      restoreBackground(backgroundFile);
-      return;
-    }
+    const controller = new AbortController();
+    currentCutout.current = controller;
+    const { signal } = controller;
     setProcessingBackground(true);
     setBackgroundError("");
+    setCutoutNotice("");
+    setCutoutProgress({ text: "Preparing photo" });
     try {
-      let cutout = cutouts[backgroundFile];
-      if (!cutout) {
-        const { removePersonBackground } = await import("@/lib/person-background");
-        cutout = await removePersonBackground(photo);
+      let mask: string | undefined;
+      let model = "MediaPipe · Quick";
+      if (cutoutMode !== "quick") {
+        try {
+          const result = await runCutoutWorker(photo, cutoutMode, signal, (progress, notice) => {
+            setCutoutProgress(progress);
+            if (notice) setCutoutNotice(notice);
+          });
+          mask = result.mask;
+          model = result.model;
+          if (result.notice) setCutoutNotice(result.notice);
+        } catch (error) {
+          signal.throwIfAborted();
+          const detail = error instanceof Error ? error.message : "The selected model failed.";
+          setCutoutNotice(cutoutModeLabels[cutoutMode] + " is unavailable. Using Quick. " + detail);
+        }
       }
-      saveCutout(backgroundFile, cutout);
+      signal.throwIfAborted();
+      if (!mask) {
+        setCutoutProgress({ text: "Initializing Quick background removal" });
+        const { removePersonBackground } = await import("@/lib/person-background");
+        mask = await removePersonBackground(photo);
+      }
+      signal.throwIfAborted();
+      setCutoutProgress({ text: "Preparing the cutout preview" });
+      await saveCutout(backgroundFile, photo, mask, photoBackground, mask, model, signal);
     } catch (error) {
-      const message = error instanceof Error && error.message.startsWith("No clear person")
-        ? error.message : "Could not remove this photo's background. Try again in an up-to-date browser.";
-      setBackgroundError(message);
+      if (!signal.aborted) setBackgroundError(error instanceof Error ? error.message : "Could not remove the photo's background.");
     } finally {
+      currentCutout.current = null;
       setProcessingBackground(false);
+      setCutoutProgress(undefined);
     }
+  }
+
+  async function photoAction(action: () => Promise<void>, text: string) {
+    if (processingBackground) return;
+    setProcessingBackground(true);
+    setCutoutProgress({ text });
+    setBackgroundError("");
+    try { await action(); }
+    catch (error) { setBackgroundError(error instanceof Error ? error.message : "The photo could not be prepared."); }
+    finally {
+      setProcessingBackground(false);
+      setCutoutProgress(undefined);
+    }
+  }
+
+  async function changePhotoBackground(background: string | File) {
+    if (!photo || !backgroundMask) return;
+    const result = cutouts[backgroundFile];
+    await photoAction(async () => {
+      const value = typeof background === "string" ? background : await encodePhotoBackground(background);
+      const otherBytes = Object.entries(layout.photoBackgrounds ?? {}).reduce((sum, [file, data]) =>
+        sum + (Number(file) === backgroundFile ? 0 : data.length), 0);
+      if (otherBytes + value.length > 180_000) throw new Error("The combined custom backgrounds are too large. Choose a smaller image.");
+      await saveCutout(backgroundFile, photo, backgroundMask, value, result?.automatic ?? backgroundMask, result?.model ?? "");
+    }, "Preparing replacement background");
+  }
+
+  async function exportPhoto(format: "image/png" | "image/jpeg") {
+    if (!photo || !backgroundMask) return;
+    await photoAction(async () => {
+      const blob = await preparePhoto(photo, backgroundMask, photoBackground, format);
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = (files[backgroundFile] ?? "Photo").replace(/\.[^.]+$/, "") + "-cutout." + (format === "image/png" ? "png" : "jpg");
+      link.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 15_000);
+    }, "Preparing original-resolution export");
   }
 
   function editPage(edit: PageEdit) {
@@ -302,6 +389,17 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
     setSelectedCopy(null);
   }
 
+  function setPhotoDimension(axis: "width" | "height", value: string) {
+    const mm = Number(value);
+    if (!photoFrame || !Number.isFinite(mm) || mm <= 0) return;
+    const length = Math.min(1, Math.max(1, mm) / printableMm[axis]);
+    const next = { ...photoFrame, [axis]: length };
+    next.x = Math.min(next.x, 1 - next.width);
+    next.y = Math.min(next.y, 1 - next.height);
+    if (selectedCopy !== null && activeCopy) editCopy(selectedCopy, { frame: next });
+    else editPage({ ...pageEdit, frame: next });
+  }
+
   function rotateCopy(copyIndex: number, copy: PageCopy, source: Preview, degrees: number) {
     const current = copy.rotation ?? 0;
     const rotation = normalizeAngle(current + degrees);
@@ -332,6 +430,8 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
     setPosition(next);
     setSelectedCopy(null);
     setBackgroundError("");
+    setCutoutNotice("");
+    setComparePhoto(undefined);
   }
 
   function switchFile(next: number) {
@@ -509,21 +609,35 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
                 onClick={removeCopy} className={buttonClass + " text-red-700"}><Trash2 size={16} /></button>
             </div>
           )}
+          {photo && !removed && photoFrame && mode === "arrange" && (
+            <fieldset className="grid grid-cols-2 gap-2">
+              <legend className="font-bold">Photo size on paper</legend>
+              {(["width", "height"] as const).map((axis) => {
+                const mm = Math.round(photoFrame[axis] * printableMm[axis] * 10) / 10;
+                return <label className="capitalize" key={axis}>{axis} (mm)
+                  <input key={mm} type="number" min={1} step={0.1} max={printableMm[axis]}
+                    defaultValue={mm} onBlur={(event) => {
+                      setPhotoDimension(axis, event.target.value);
+                      event.target.value = String(Math.round(Math.min(printableMm[axis], Math.max(1, Number(event.target.value) || mm)) * 10) / 10);
+                    }}
+                    onKeyDown={(event) => { if (event.key === "Enter") event.currentTarget.blur(); }} className={selectClass} />
+                </label>;
+              })}
+            </fieldset>
+          )}
           {photo && !removed && (
-            <div className="space-y-2">
-              <button type="button" disabled={processingBackground} onClick={toggleBackground}
-                className={buttonClass + " flex w-full items-center justify-center gap-2"} aria-busy={processingBackground}>
-                {processingBackground ? <Loader2 size={16} className="animate-spin" /> : <ScanFace size={16} />}
-                {processingBackground ? "Removing background…" : backgroundMask ? "Restore background" : "Remove background"}
-              </button>
-              {backgroundMask && (
-                <button type="button" disabled={processingBackground} className={buttonClass + " w-full"}
-                  onClick={() => setRefinement({ file: backgroundFile, photo, mask: backgroundMask })}>
-                  Refine background
-                </button>
-              )}
-              {backgroundError && <p role="alert" className="text-red-700">{backgroundError}</p>}
-            </div>
+            <PhotoBackgroundTools mode={cutoutMode} active={!!backgroundMask} comparing={comparePhoto === backgroundFile}
+              busy={processingBackground} progress={cutoutProgress} cancellable={!!currentCutout.current}
+              notice={cutoutNotice} error={backgroundError} background={photoBackground} model={cutouts[backgroundFile]?.model}
+              onMode={setCutoutMode} onRun={() => void runBackgroundRemoval()} onCancel={() => currentCutout.current?.abort()}
+              onCompare={() => setComparePhoto(comparePhoto === backgroundFile ? undefined : backgroundFile)}
+              onBackground={(color) => void changePhotoBackground(color)} onImage={(file) => void changePhotoBackground(file)}
+              onExport={(format) => void exportPhoto(format)}
+              onOriginal={() => { restoreBackground(backgroundFile); setComparePhoto(undefined); }}
+              onRefine={() => {
+                if (backgroundMask) setRefinement({ file: backgroundFile, photo, mask: backgroundMask,
+                  automatic: cutouts[backgroundFile]?.automatic ?? backgroundMask });
+              }} />
           )}
           <p className="text-neutral-600">{mode === "crop"
             ? "Drag the handles around what you want to keep. Then choose Arrange to place the cropped page on the paper."
@@ -546,8 +660,13 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
         </button>
       </footer>
       {refinement && (
-        <PersonMaskBrush photo={refinement.photo} mask={refinement.mask} onClose={() => setRefinement(undefined)}
-          onApply={(cutout) => { saveCutout(refinement.file, cutout); setRefinement(undefined); }} />
+        <PersonMaskBrush photo={refinement.photo} mask={refinement.mask} automatic={refinement.automatic}
+          onClose={() => setRefinement(undefined)} onApply={(mask) => {
+            setRefinement(undefined);
+            void photoAction(() => saveCutout(refinement.file, refinement.photo, mask,
+              layout.photoBackgrounds?.[refinement.file] ?? "", refinement.automatic, cutouts[refinement.file]?.model ?? ""),
+              "Preparing refined cutout");
+          }} />
       )}
     </dialog>
   );
