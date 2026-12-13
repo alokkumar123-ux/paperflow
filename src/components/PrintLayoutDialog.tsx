@@ -577,7 +577,7 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
                 {Object.keys(paperSizes).map((size) => <option key={size}>{size}</option>)}
               </select>
             </label>
-            <label className="font-bold">Paper orientation
+            <label className="font-bold">Orientation
               <select value={layout.orientation} onChange={(event) => setLayout({ ...layout, orientation: event.target.value as PrintLayout["orientation"] })} className={selectClass}>
                 <option value="portrait">Portrait</option><option value="landscape">Landscape</option>
               </select>
