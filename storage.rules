@@ -2,7 +2,7 @@ rules_version = '2';
 service firebase.storage {
   match /b/{bucket}/o {
     match /paperflow_uploads/{shopId}/{uid}/{submissionId}/{filename} {
-      allow create: if request.auth != null && request.auth.uid == uid && uid != "migration" &&
+      allow create: if request.auth != null && request.auth.uid == uid && uid != "migration" && uid != "whatsapp" &&
         request.resource.size > 0 && request.resource.size <= 20 * 1024 * 1024 &&
         request.resource.contentType in ['application/pdf', 'image/png', 'image/jpeg'];
     }

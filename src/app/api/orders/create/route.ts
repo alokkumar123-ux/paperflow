@@ -2,8 +2,8 @@ import { adminDb } from "@/lib/firebase-admin";
 import { collections, maxFileBytes, maxFiles, uploadRoot } from "@/lib/collections";
 import { apiError, documentId, RequestError, requireUser } from "@/lib/server-access";
 import { shopObject } from "@/lib/order-files";
-import { calculatePrice, formatSelectedPagesToRange, getSelectedPageNumbers } from "@/lib/utils";
-import { FieldValue } from "firebase-admin/firestore";
+import { writePrintOrder, type PrintOrderFile } from "@/lib/create-print-order";
+import { selectedPrintPages } from "@/lib/order-selection";
 import { PDFDocument } from "pdf-lib";
 
 interface IncomingFile { path: string; name: string; pageRange?: string }
@@ -36,7 +36,7 @@ export async function POST(request: Request) {
 
     const prefix = `${uploadRoot}/${shopId}/${user.uid}/${submissionId}/`;
     const paths = new Set<string>();
-    const files: { name: string; path: string; size: number; format: "pdf" | "image"; totalPages: number; pageCount: number; pageRange: string }[] = [];
+    const files: PrintOrderFile[] = [];
     let totalBytes = 0;
     for (const incoming of body.files as IncomingFile[]) {
       if (typeof incoming?.path !== "string" || !incoming.path.startsWith(prefix) ||
@@ -71,16 +71,11 @@ export async function POST(request: Request) {
         }
       }
       if (totalPages < 1 || totalPages > 1000) throw new RequestError(400, "Use documents with 1–1,000 pages.");
-      const requested = typeof incoming.pageRange === "string" ? incoming.pageRange.trim() : "";
-      if (requested && requested !== "all" && (!/^\d+(?:\s*-\s*\d+)?(?:\s*,\s*\d+(?:\s*-\s*\d+)?)*$/.test(requested) ||
-          requested.length > 2000 || (requested.match(/\d+/g) || []).some((page) => Number(page) < 1 || Number(page) > totalPages))) {
-        throw new RequestError(400, `Invalid page range for ${name}.`);
-      }
-      const pages = getSelectedPageNumbers(requested.replace(/\s/g, ""), totalPages);
-      files.push({ name, path: incoming.path, size, format, totalPages, pageCount: pages.length,
-        pageRange: format === "pdf" ? formatSelectedPagesToRange(pages) : "" });
+      const selection = selectedPrintPages(incoming.pageRange, totalPages);
+      if (!selection) throw new RequestError(400, `Invalid page range for ${name}.`);
+      files.push({ name, path: incoming.path, size, format, totalPages, pageCount: selection.pageCount,
+        pageRange: format === "pdf" ? selection.pageRange : "" });
     }
-    const pageCount = files.reduce((sum, file) => sum + file.pageCount, 0);
     const counter = adminDb.collection(collections.counters).doc(`shop_${shopId}`);
     const result = await adminDb.runTransaction(async (tx) => {
       const [known, currentShop, sequence] = await Promise.all([tx.get(orderRef), tx.get(shopRef), tx.get(counter)]);
@@ -92,21 +87,10 @@ export async function POST(request: Request) {
       if (!shop || shop.isBlocked || shop.is_blocked || !(shop.isOpen ?? shop.is_open ?? true)) {
         throw new RequestError(409, "This print shop is currently closed.");
       }
-      const cost = calculatePrice(shop.rateBw ?? shop.rate_bw ?? 2, shop.rateColor ?? shop.rate_color ?? 10,
-        shop.duplexDiscount ?? 0.15, color, sides, pageCount, copies);
-      const next = (sequence.get("current") ?? 1000) + 1;
-      const ticketNumber = `TX-${next}`;
-      tx.set(counter, { current: next });
-      tx.create(orderRef, {
-        id: orderRef.id, shopId, customerUid: user.uid, ticketNumber, ticketNum: next,
-        fileName: files.length === 1 ? files[0].name : `${files[0].name} (+${files.length - 1} more)`,
-        files, fileSize: totalBytes, pageCount, copies, color, sides,
+      return writePrintOrder(tx, orderRef, counter, sequence.get("current"), shop, {
+        shopId, customerUid: user.uid, files, copies, color, sides,
         notes: typeof body.notes === "string" ? body.notes.trim().slice(0, 500) : "",
-        amount: cost.total, subtotal: cost.subtotal, discountTotal: cost.discountTotal,
-        paymentStatus: "unpaid", status: "queued",
-        createdAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp(),
       });
-      return { ticketNumber, amount: cost.total };
     });
     return Response.json({ orderId: orderRef.id, ...result });
   } catch (error) { return apiError(error); }

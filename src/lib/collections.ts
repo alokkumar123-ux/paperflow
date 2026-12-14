@@ -4,6 +4,10 @@ export const collections = {
   counters: "paperflow_counters",
   admins: "paperflow_admins",
   printAttempts: "paperflow_print_attempts",
+  whatsappInbox: "paperflow_whatsapp_inbox",
+  whatsappAttachments: "paperflow_whatsapp_attachments",
+  whatsappConnections: "paperflow_whatsapp_connections",
+  whatsappNumbers: "paperflow_whatsapp_numbers",
 } as const;
 
 export const uploadRoot = "paperflow_uploads";

@@ -35,6 +35,9 @@ service cloud.firestore {
         request.resource.data.duplexDiscount is number && request.resource.data.duplexDiscount >= 0 &&
         request.resource.data.duplexDiscount <= 1;
     }
+    match /paperflow_whatsapp_inbox/{shopId}/paperflow_whatsapp_attachments/{attachmentId} {
+      allow read: if owner(shopId) || admin();
+    }
     match /paperflow_orders/{orderId} {
       allow get: if admin() || owner(resource.data.shopId) ||
         (signedIn() && resource.data.customerUid == request.auth.uid);

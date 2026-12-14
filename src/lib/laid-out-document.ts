@@ -60,12 +60,12 @@ async function checkedSource(file: OrderFile, shopId: string) {
   return { original, format: file.format };
 }
 
-export async function layoutSourceResponse(file: OrderFile, shopId: string) {
+export async function layoutSourceResponse(file: OrderFile, shopId: string, mime?: "application/pdf" | "image/jpeg" | "image/png") {
   const { original, format } = await checkedSource(file, shopId);
   const stream = Readable.toWeb(original.createReadStream()) as ReadableStream<Uint8Array>;
   return new Response(stream, {
     headers: {
-      "Content-Type": format === "pdf" ? "application/pdf" : "application/octet-stream",
+      "Content-Type": mime ?? (format === "pdf" ? "application/pdf" : "application/octet-stream"),
       "Cache-Control": "private, no-store",
       "X-PaperFlow-Page-Range": encodeURIComponent(file.pageRange),
     },

@@ -9,6 +9,7 @@ import { onAuthStateChanged, signOut, type User as FirebaseUser } from "firebase
 import { collections } from "@/lib/collections";
 import { authFetch, authPost } from "@/lib/auth-fetch";
 import PrintLayoutDialog from "@/components/PrintLayoutDialog";
+import WhatsAppInbox, { useWhatsAppInbox } from "@/components/WhatsAppInbox";
 import type { PrintLayout } from "@/lib/print-layout";
 import type { PrintOptions } from "@/lib/print-options";
 import { connectPrinter, inspectPrinter, sendPrintDocuments, sendTestPage } from "@/lib/qz-client";
@@ -35,6 +36,7 @@ import {
   Banknote,
   Sparkles,
   Loader2,
+  MessageCircle,
   Lock,
   AlertTriangle,
   X,
@@ -65,6 +67,7 @@ interface Order {
   copies: number;
   amount: number;
   notes?: string;
+  source?: "whatsapp";
   paymentStatus: "unpaid" | "paid_offline";
   status: "queued" | "printing" | "ready" | "completed";
   createdAt?: any;
@@ -92,6 +95,7 @@ export default function DashboardShopPage({
   const [currentShop, setCurrentShop] = useState<Shop | null>(null);
   const [orders, setOrders] = useState<Order[]>([]);
   const [statusFilter, setStatusFilter] = useState<string>("all");
+  const [dashboardView, setDashboardView] = useState<"orders" | "whatsapp">("orders");
   const [isEditingRates, setIsEditingRates] = useState(false);
   const [loadingShop, setLoadingShop] = useState(true);
   const [updatingOrderId, setUpdatingOrderId] = useState<string | null>(null);
@@ -99,6 +103,7 @@ export default function DashboardShopPage({
   const [isTogglingOpen, setIsTogglingOpen] = useState(false);
 
   const [user, setUser] = useState<FirebaseUser | null>(null);
+  const whatsappInbox = useWhatsAppInbox(user && currentShop?.id === shopId ? shopId : undefined);
   const [accessError, setAccessError] = useState("");
   const [notice, setNotice] = useState("");
   const [showPrinterModal, setShowPrinterModal] = useState(false);
@@ -226,6 +231,7 @@ export default function DashboardShopPage({
           copies: data.copies || 1,
           amount: data.amount || 0,
           notes: data.notes,
+          source: data.source === "whatsapp" ? "whatsapp" : undefined,
           paymentStatus: data.paymentStatus || "unpaid",
           status: data.status || "queued",
           printAttempt: data.printAttempt,
@@ -572,6 +578,17 @@ export default function DashboardShopPage({
 
       {/* Main Content Area */}
       <main className="flex-1 max-w-7xl w-full mx-auto px-6 py-6 space-y-6">
+        <nav aria-label="Shop workspace" className="flex flex-wrap items-center gap-2">
+          <button type="button" aria-pressed={dashboardView === "orders"} onClick={() => setDashboardView("orders")}
+            className={`inline-flex items-center gap-2 rounded-lg border-2 border-[#191919] px-4 py-2 text-sm font-bold ${dashboardView === "orders" ? "bg-[#191919] text-white" : "bg-white hover:bg-neutral-100"}`}>
+            <Printer size={16} /> Print orders
+          </button>
+          <button type="button" aria-pressed={dashboardView === "whatsapp"} onClick={() => setDashboardView("whatsapp")}
+            className={`inline-flex items-center gap-2 rounded-lg border-2 border-[#191919] px-4 py-2 text-sm font-bold ${dashboardView === "whatsapp" ? "bg-[#191919] text-white" : "bg-white hover:bg-neutral-100"}`}>
+            <MessageCircle size={16} /> WhatsApp Inbox
+            {whatsappInbox.items.length > 0 && <span className="rounded-full bg-emerald-100 px-2 text-xs text-emerald-900">{whatsappInbox.items.length}{whatsappInbox.hasMore ? "+" : ""}</span>}
+          </button>
+        </nav>
         {/* Rate Editor Panel (Collapsible) */}
         {isEditingRates && (
           <div className="bg-white border-2 border-[#191919] rounded-xl p-5 shadow-[5px_5px_0px_#191919] space-y-4">
@@ -626,6 +643,14 @@ export default function DashboardShopPage({
           </div>
         )}
 
+        {dashboardView === "whatsapp" && currentShop ? (
+          <WhatsAppInbox key={shopId} shopId={shopId} inbox={whatsappInbox} rates={currentShop} onCreated={({ orderId, ticketNumber }) => {
+            setStatusFilter("queued");
+            setDashboardView("orders");
+            setPrintPreview({ orderId, index: 0 });
+            setNotice(`${ticketNumber} created from WhatsApp.`);
+          }} />
+        ) : <>
         {/* Counter Summary / Filter Tabs */}
         <div className="flex flex-wrap items-center gap-2 border-b-2 border-[#191919] pb-3">
           {[
@@ -833,7 +858,7 @@ export default function DashboardShopPage({
                       </a>
                     ) : (
                       <span className="text-[10px] text-neutral-400 font-mono italic">
-                        {order.status === "completed" ? "Cleaned up" : "Storage upload"}
+                        {order.status === "completed" ? "Cleaned up" : order.source === "whatsapp" ? "WhatsApp" : "Storage upload"}
                       </span>
                     )}
 
@@ -929,6 +954,7 @@ export default function DashboardShopPage({
             ))}
           </div>
         )}
+        </>}
       </main>
 
 

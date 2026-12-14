@@ -1,0 +1,15 @@
+# Credentials and local configuration
+.env*
+!.env.example
+service-account.json
+*.pem
+.vercel/
+
+# Local build and print artifacts
+node_modules/
+.next/
+*.tsbuildinfo
+temp_prints/
+.temp_prints/
+PaperFlow-Client-Package/
+/public/vision-runtime/

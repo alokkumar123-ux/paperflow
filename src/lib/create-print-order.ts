@@ -1,0 +1,35 @@
+import { FieldValue, type DocumentData, type DocumentReference, type Transaction } from "firebase-admin/firestore";
+import { calculatePrice } from "@/lib/utils";
+
+export interface PrintOrderFile {
+  name: string;
+  path: string;
+  size: number;
+  format: "pdf" | "image";
+  totalPages: number;
+  pageCount: number;
+  pageRange: string;
+}
+
+export function writePrintOrder(tx: Transaction, orderRef: DocumentReference, counter: DocumentReference,
+  current: number | undefined, shop: DocumentData, order: {
+    shopId: string; customerUid: string; copies: number; color: "bw" | "color";
+    sides: "single" | "duplex"; files: PrintOrderFile[]; notes: string; source?: "whatsapp";
+  }) {
+  const { files, copies, color, sides } = order;
+  const pageCount = files.reduce((sum, file) => sum + file.pageCount, 0);
+  const price = calculatePrice(shop.rateBw ?? shop.rate_bw ?? 2, shop.rateColor ?? shop.rate_color ?? 10,
+    shop.duplexDiscount ?? 0.15, color, sides, pageCount, copies);
+  const next = (current ?? 1000) + 1;
+  const ticketNumber = `TX-${next}`;
+  tx.set(counter, { current: next });
+  tx.create(orderRef, {
+    ...order, id: orderRef.id, ticketNumber, ticketNum: next, pageCount,
+    fileName: files.length === 1 ? files[0].name : `${files[0].name} (+${files.length - 1} more)`,
+    fileSize: files.reduce((sum, file) => sum + file.size, 0),
+    amount: price.total, subtotal: price.subtotal, discountTotal: price.discountTotal,
+    paymentStatus: "unpaid", status: "queued",
+    createdAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp(),
+  });
+  return { ticketNumber, amount: price.total };
+}

@@ -2,7 +2,7 @@ import { strict as assert } from "node:assert";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { createContext, runInContext } from "node:vm";
-import { createHash, generateKeyPairSync, verify } from "node:crypto";
+import { createHash, createHmac, generateKeyPairSync, verify } from "node:crypto";
 import { initializeApp } from "firebase/app";
 import { connectAuthEmulator, createUserWithEmailAndPassword, getAuth, signInAnonymously } from "firebase/auth";
 import { collection, connectFirestoreEmulator, doc, getDoc, getDocs, getFirestore, query, setDoc, updateDoc, where } from "firebase/firestore";
@@ -55,7 +55,7 @@ const sign = await import("../src/app/api/print/sign/route");
 const ready = await import("../src/app/api/orders/ready/route");
 const cleanup = await import("../src/app/api/orders/cleanup/route");
 const admin = await import("../src/app/api/admin/manage-shop/route");
-const { adminStorage } = await import("../src/lib/firebase-admin");
+const { adminDb, adminStorage } = await import("../src/lib/firebase-admin");
 
 const ownerClient = client("owner");
 const buyerClient = client("buyer");
@@ -396,5 +396,156 @@ const cutoutPdf = await PDFDocument.load(await renderPrintLayout(testPhoto, "ima
 assert.equal(cutoutPdf.getPageCount(), 1);
 assert.ok(cutoutPdf.context.enumerateIndirectObjects().some(([, object]) =>
   object instanceof PDFRawStream && object.dict.has(PDFName.of("SMask"))));
-console.log("PaperFlow emulator smoke test passed: roles, uploads, order pricing, settings, signed print, page removal, page rotation, pasted pages, photo cutouts, centred layouts, readiness and cleanup.");
+const whatsappPhoneId = "123456789";
+const whatsappSecret = "test-app-secret";
+Object.assign(process.env, {
+  PAPERFLOW_WHATSAPP_SHOP_ID: shopId,
+  PAPERFLOW_WHATSAPP_PHONE_ID: whatsappPhoneId,
+  PAPERFLOW_WHATSAPP_APP_SECRET: whatsappSecret,
+  PAPERFLOW_WHATSAPP_VERIFY_TOKEN: "test-verification-token",
+  PAPERFLOW_WHATSAPP_ACCESS_TOKEN: "test-access-token",
+  PAPERFLOW_WHATSAPP_META_APP_ID: "1111",
+  PAPERFLOW_WHATSAPP_SIGNUP_CONFIG_ID: "2222",
+  PAPERFLOW_WHATSAPP_TOKEN_KEY: "a1".repeat(32),
+});
+const webhook = await import("../src/app/api/whatsapp/webhook/route");
+const whatsapp = await import("../src/app/api/whatsapp/inbox/route");
+const whatsappConnect = await import("../src/app/api/whatsapp/connect/route");
+const livePhoneId = "56789";
+const liveWabaId = "98765";
+const liveAccessToken = "separate-shop-token";
+const verifyUrl = "http://localhost/api/whatsapp/webhook?hub.mode=subscribe&hub.challenge=123456";
+assert.equal(await webhook.GET(new Request(`${verifyUrl}&hub.verify_token=test-verification-token`)).text(), "123456");
+assert.equal(webhook.GET(new Request(`${verifyUrl}&hub.verify_token=wrong`)).status, 403);
+const webhookRequest = (phoneId: string, type: "document" | "image", media: object, signature?: string, wabaId = liveWabaId) => {
+  const body = JSON.stringify({ object: "whatsapp_business_account", entry: [{ id: wabaId, changes: [{ field: "messages", value: {
+    metadata: { phone_number_id: phoneId }, contacts: [{ wa_id: "911234567890", profile: { name: "Test customer" } }],
+    messages: [{ id: `wamid.${id}.${JSON.stringify(media)}`, from: "911234567890", type, [type]: media }],
+  } }] }] });
+  const digest = createHmac("sha256", whatsappSecret).update(body).digest("hex");
+  return new Request("http://localhost/api/whatsapp/webhook", { method: "POST", body,
+    headers: { "x-hub-signature-256": signature ?? `sha256=${digest}` } });
+};
+const originalFetch = globalThis.fetch;
+let mediaDownloads = 0;
+const syncRequests: string[] = [];
+globalThis.fetch = async (input: URL | Request | string, init?: RequestInit) => {
+  const url = new URL(input instanceof Request ? input.url : input);
+  if (url.hostname === "graph.facebook.com") {
+    const auth = new Headers(init?.headers).get("authorization");
+    const asset = url.pathname.split("/").at(-1);
+    if (asset === "access_token") {
+      assert.equal(url.searchParams.get("client_secret"), whatsappSecret);
+      return Response.json({ access_token: liveAccessToken });
+    }
+    if (asset === "phone_numbers" || asset === "subscribed_apps" || asset === livePhoneId || asset === "smb_app_data") {
+      assert.equal(auth, "Bearer " + liveAccessToken);
+      if (asset === "phone_numbers") return Response.json({ data: [{ id: livePhoneId }] });
+      if (asset === livePhoneId) return Response.json({ display_phone_number: "+91 55555 01111", platform_type: "CLOUD_API", is_on_biz_app: true });
+      if (asset === "smb_app_data") {
+        const { sync_type } = JSON.parse(String(init?.body));
+        syncRequests.push(sync_type);
+        return Response.json({ request_id: sync_type + "_id" });
+      }
+      assert.equal(init?.method, "POST");
+      return Response.json({ success: true });
+    }
+    const receivingPhone = url.searchParams.get("phone_number_id");
+    if (receivingPhone === livePhoneId) assert.equal(auth, "Bearer " + liveAccessToken);
+    else {
+      assert.equal(receivingPhone, whatsappPhoneId);
+      assert.equal(auth, "Bearer test-access-token");
+    }
+    const image = url.pathname.endsWith("/222");
+    return Response.json({ url: `https://lookaside.fbsbx.com/${image ? "image" : "pdf"}`,
+      mime_type: image ? "image/jpeg" : "application/pdf", file_size: image ? testPhoto.length : content.length });
+  }
+  if (url.hostname === "lookaside.fbsbx.com") {
+    mediaDownloads++;
+    return new Response(Uint8Array.from(url.pathname === "/image" ? testPhoto : content));
+  }
+  return originalFetch(input, init);
+};
+
+try {
+  const attachment = { id: "111", mime_type: "application/pdf", filename: "admit.pdf", caption: "Two copies" };
+  assert.equal((await webhook.POST(webhookRequest(whatsappPhoneId, "document", attachment, "bad signature"))).status, 403);
+  assert.equal((await webhook.POST(webhookRequest("999", "document", attachment))).status, 200);
+  assert.equal(mediaDownloads, 0);
+  assert.equal((await webhook.POST(webhookRequest(whatsappPhoneId, "document", attachment))).status, 200);
+  assert.equal((await webhook.POST(webhookRequest(whatsappPhoneId, "document", attachment))).status, 200);
+  assert.equal(mediaDownloads, 1);
+  const inboxPath = [collections.whatsappInbox, shopId, collections.whatsappAttachments] as const;
+  const inboxQuery = collection(ownerClient.db, ...inboxPath);
+  const [item] = (await getDocs(inboxQuery)).docs;
+  assert.equal(item.get("caption"), "Two copies");
+  assert.equal(item.get("totalPages"), 3);
+  await assert.rejects(getDocs(collection(strangerClient.db, ...inboxPath)));
+  await assert.rejects(updateDoc(item.ref, { totalPages: 1000 }));
+  const preview = { shopId, id: item.id, action: "preview" };
+  await result(await whatsapp.POST(request(strangerToken, preview)), 403);
+  const previewResponse = await whatsapp.POST(request(ownerToken, preview));
+  assert.equal(previewResponse.headers.get("content-type"), "application/pdf");
+  assert.deepEqual(new Uint8Array(await previewResponse.arrayBuffer()), content);
+
+  const convert = { shopId, id: item.id, action: "create-order", copies: 2, color: "bw", sides: "duplex", pageRange: "1, 3" };
+  await result(await whatsapp.POST(request(strangerToken, convert)), 403);
+  await result(await whatsapp.POST(request(ownerToken, { ...convert, pageRange: "4" })), 400);
+  const conversions = await Promise.all([1, 2].map(async () => result(await whatsapp.POST(request(ownerToken, convert)))));
+  assert.equal(conversions[0].orderId, conversions[1].orderId);
+  assert.equal(conversions[0].amount, 8);
+  const converted = await getDoc(doc(ownerClient.db, collections.orders, conversions[0].orderId));
+  assert.equal(converted.get("source"), "whatsapp");
+  assert.equal(converted.get("notes"), "Two copies");
+  const convertedJob = await result(await print.POST(request(ownerToken, { orderId: converted.id, printer })));
+  assert.equal(convertedJob.options.copies, 2);
+  assert.equal(convertedJob.options.duplex, "long-edge");
+  assert.deepEqual(convertedJob.data[0].options, { pageRanges: "1, 3" });
+  assert.equal((await getDoc(item.ref)).get("status"), "converted");
+
+  assert.equal((await webhook.POST(webhookRequest(whatsappPhoneId, "image", { id: "222", mime_type: "image/jpeg" }))).status, 200);
+  const photo = (await getDocs(inboxQuery)).docs.find((entry) => entry.get("format") === "image")!;
+  assert.equal(photo.get("totalPages"), 1);
+  const photoPath = photo.get("path");
+  const discard = { shopId, id: photo.id, action: "discard" };
+  await result(await whatsapp.POST(request(ownerToken, discard)));
+  await result(await whatsapp.POST(request(ownerToken, discard)));
+  assert.equal((await adminStorage.bucket().file(photoPath).exists())[0], false);
+  assert.equal((await getDoc(photo.ref)).get("status"), "discarded");
+
+  assert.equal((await webhook.POST(webhookRequest(whatsappPhoneId, "document", { id: "333", mime_type: "application/zip" }))).status, 200);
+  const unsupported = (await getDocs(inboxQuery)).docs.find((entry) => entry.get("status") === "unsupported");
+  assert.match(unsupported?.get("error"), /resend/);
+  assert.equal(mediaDownloads, 2);
+
+  const secondClient = client("second-shop");
+  const { user: secondOwner } = await createUserWithEmailAndPassword(secondClient.auth, "second-" + id + "@example.test", "test-owner-password");
+  const secondToken = await secondOwner.getIdToken();
+  await setDoc(doc(secondClient.db, collections.shops, secondOwner.uid), {
+    name: "Second shop", ownerUid: secondOwner.uid, ownerEmail: secondOwner.email,
+    isOpen: true, rateBw: 2, rateColor: 10, duplexDiscount: 0.15,
+  });
+  const connect = { shopId: secondOwner.uid, code: "mock-meta-code", wabaId: liveWabaId };
+  await result(await whatsappConnect.POST(request(ownerToken, connect)), 403);
+  await result(await whatsappConnect.POST(request(secondToken, { ...connect, phoneId: "999" })), 422);
+  await result(await whatsappConnect.POST(request(secondToken, connect)));
+  await result(await whatsappConnect.POST(request(secondToken, connect)));
+  assert.deepEqual(syncRequests, ["smb_app_state_sync", "history"]);
+  await result(await whatsappConnect.POST(request(ownerToken, { ...connect, shopId })), 409);
+  const credential = await adminDb.collection(collections.whatsappNumbers).doc(livePhoneId).get();
+  assert.notEqual(credential.get("token"), liveAccessToken);
+  await assert.rejects(getDoc(doc(secondClient.db, collections.whatsappNumbers, livePhoneId)));
+
+  assert.equal((await webhook.POST(webhookRequest(livePhoneId, "document", attachment, undefined, "999"))).status, 200);
+  assert.equal(mediaDownloads, 2);
+  assert.equal((await webhook.POST(webhookRequest(livePhoneId, "document", attachment))).status, 200);
+  assert.equal(mediaDownloads, 3);
+  const secondInbox = [collections.whatsappInbox, secondOwner.uid, collections.whatsappAttachments] as const;
+  assert.equal((await getDocs(collection(secondClient.db, ...secondInbox))).size, 1);
+  await assert.rejects(getDocs(collection(ownerClient.db, ...secondInbox)));
+} finally {
+  globalThis.fetch = originalFetch;
+}
+
+console.log("PaperFlow emulator smoke test passed: QR orders, signed QZ printing, print layouts, cleanup, and WhatsApp attachment import, access, conversion, and removal.");
 process.exit(0);
