@@ -1,5 +1,6 @@
 import { FieldValue, type DocumentData, type DocumentReference, type Transaction } from "firebase-admin/firestore";
 import { calculatePrice } from "@/lib/utils";
+import type { PrintOptions } from "@/lib/print-options";
 
 export interface PrintOrderFile {
   name: string;
@@ -15,11 +16,14 @@ export function writePrintOrder(tx: Transaction, orderRef: DocumentReference, co
   current: number | undefined, shop: DocumentData, order: {
     shopId: string; customerUid: string; copies: number; color: "bw" | "color";
     sides: "single" | "duplex"; files: PrintOrderFile[]; notes: string; source?: "whatsapp";
+    paymentMode?: "online"; sourcePaths?: string[];
+    printPaper?: Pick<PrintOptions, "size" | "units" | "orientation" | "scaleContent">;
   }) {
   const { files, copies, color, sides } = order;
   const pageCount = files.reduce((sum, file) => sum + file.pageCount, 0);
   const price = calculatePrice(shop.rateBw ?? shop.rate_bw ?? 2, shop.rateColor ?? shop.rate_color ?? 10,
     shop.duplexDiscount ?? 0.15, color, sides, pageCount, copies);
+  const amount = order.paymentMode === "online" ? Math.round(price.total * 100) / 100 : price.total;
   const next = (current ?? 1000) + 1;
   const ticketNumber = `TX-${next}`;
   tx.set(counter, { current: next });
@@ -27,9 +31,9 @@ export function writePrintOrder(tx: Transaction, orderRef: DocumentReference, co
     ...order, id: orderRef.id, ticketNumber, ticketNum: next, pageCount,
     fileName: files.length === 1 ? files[0].name : `${files[0].name} (+${files.length - 1} more)`,
     fileSize: files.reduce((sum, file) => sum + file.size, 0),
-    amount: price.total, subtotal: price.subtotal, discountTotal: price.discountTotal,
+    amount, subtotal: price.subtotal, discountTotal: price.discountTotal,
     paymentStatus: "unpaid", status: "queued",
     createdAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp(),
   });
-  return { ticketNumber, amount: price.total };
+  return { ticketNumber, amount };
 }

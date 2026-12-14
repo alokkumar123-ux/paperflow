@@ -501,7 +501,13 @@ try {
   assert.equal(convertedJob.options.copies, 2);
   assert.equal(convertedJob.options.duplex, "long-edge");
   assert.deepEqual(convertedJob.data[0].options, { pageRanges: "1, 3" });
-  assert.equal((await getDoc(item.ref)).get("status"), "converted");
+  const convertedAttachment = await getDoc(item.ref);
+  assert.equal(convertedAttachment.get("status"), "converted");
+  assert.equal(convertedAttachment.get("sender"), item.get("sender"));
+  assert.equal(convertedAttachment.get("name"), "admit.pdf");
+  assert.equal(convertedAttachment.get("ticketNumber"), conversions[0].ticketNumber);
+  assert.ok(convertedAttachment.get("receivedAt"));
+  assert.equal(convertedAttachment.get("path"), undefined);
 
   assert.equal((await webhook.POST(webhookRequest(whatsappPhoneId, "image", { id: "222", mime_type: "image/jpeg" }))).status, 200);
   const photo = (await getDocs(inboxQuery)).docs.find((entry) => entry.get("format") === "image")!;
@@ -547,5 +553,97 @@ try {
   globalThis.fetch = originalFetch;
 }
 
-console.log("PaperFlow emulator smoke test passed: QR orders, signed QZ printing, print layouts, cleanup, and WhatsApp attachment import, access, conversion, and removal.");
+Object.assign(process.env, {
+  PAPERFLOW_RAZORPAY_SHOP_ID: shopId,
+  PAPERFLOW_RAZORPAY_KEY_ID: "rzp_test_paperflow",
+  PAPERFLOW_RAZORPAY_KEY_SECRET: "checkout-test-secret",
+  PAPERFLOW_RAZORPAY_WEBHOOK_SECRET: "webhook-test-secret",
+});
+const checkoutRoute = await import("../src/app/api/payments/checkout/route");
+const paymentWebhook = await import("../src/app/api/payments/webhook/route");
+const paidSubmission = crypto.randomUUID();
+const sourcePath = uploadRoot + "/" + shopId + "/" + buyer.uid + "/" + paidSubmission + "/online.pdf";
+await uploadBytes(ref(buyerClient.storage, sourcePath), content, { contentType: "application/pdf" });
+const onlineOrder = await result(await create.POST(request(buyerToken, {
+  ...input, submissionId: paidSubmission, copies: 1, online: true, files: [{ name: "online.pdf", path: sourcePath }],
+  layout: { paper: "A5", orientation: "landscape", scale: "fit", edits: { 0: { 2: { removed: true } } } },
+})));
+assert.equal(onlineOrder.paymentMode, "online");
+assert.equal(onlineOrder.amount, 4);
+const onlineDoc = doc(ownerClient.db, collections.orders, onlineOrder.orderId);
+const storedOnlineOrder = await getDoc(onlineDoc);
+const printReadyPath = storedOnlineOrder.get("files")[0].path;
+const [editedPdf] = await adminStorage.bucket().file(printReadyPath).download();
+assert.equal((await PDFDocument.load(editedPdf)).getPageCount(), 2);
+await assert.rejects(updateDoc(onlineDoc, { paymentStatus: "paid_offline" }));
+const paidPrintRequest = { orderId: onlineOrder.orderId, printer, automatic: true };
+await result(await print.POST(request(ownerToken, paidPrintRequest)), 409);
+await result(await checkoutRoute.POST(request(strangerToken, { orderId: onlineOrder.orderId })), 404);
+
+function capturedPayment(amount: number, signed = true) {
+  const body = JSON.stringify({ event: "payment.captured", payload: { payment: {
+    entity: { id: "pay_TestCapture", order_id: "order_TestCapture", amount, currency: "INR", status: "captured" },
+  } } });
+  return new Request("http://localhost/api/payments/webhook", { method: "POST", body, headers: {
+    "x-razorpay-signature": signed ? createHmac("sha256", "webhook-test-secret").update(body).digest("hex") : "0".repeat(64),
+  } });
+}
+
+let providerCreates = 0;
+let providerPaymentStatus = "authorized";
+globalThis.fetch = async (input, init) => {
+  const url = new URL(input instanceof Request ? input.url : input);
+  if (url.hostname !== "api.razorpay.com") return originalFetch(input, init);
+  assert.equal(new Headers(init?.headers).get("authorization"), "Basic " + Buffer.from("rzp_test_paperflow:checkout-test-secret").toString("base64"));
+  if (url.pathname === "/v1/orders/order_TestCapture/payments") {
+    return Response.json({ items: [{ id: "pay_TestCapture", order_id: "order_TestCapture",
+      amount: 400, currency: "INR", status: providerPaymentStatus }] });
+  }
+  assert.equal(url.pathname, "/v1/orders");
+  const body = JSON.parse(String(init?.body));
+  assert.equal(body.amount, 400);
+  assert.equal(body.currency, "INR");
+  providerCreates++;
+  return Response.json({ id: "order_TestCapture", amount: 400, currency: "INR" });
+};
+try {
+  const paymentInput = { orderId: onlineOrder.orderId };
+  assert.equal((await result(await checkoutRoute.POST(request(buyerToken, paymentInput)))).providerOrderId, "order_TestCapture");
+  await result(await checkoutRoute.POST(request(buyerToken, paymentInput)));
+  assert.equal(providerCreates, 1);
+  const checkPayment = { ...paymentInput, action: "status" };
+  assert.equal((await result(await checkoutRoute.POST(request(buyerToken, checkPayment)))).paid, false);
+  await result(await checkoutRoute.POST(request(buyerToken, { ...paymentInput, action: "verify", payment: {
+    razorpay_order_id: "order_TestCapture", razorpay_payment_id: "pay_TestCapture", razorpay_signature: "0".repeat(64),
+  } })), 400);
+  assert.equal((await paymentWebhook.POST(capturedPayment(400, false))).status, 401);
+  assert.equal((await paymentWebhook.POST(capturedPayment(401))).status, 409);
+  assert.equal((await getDoc(onlineDoc)).get("paymentStatus"), "unpaid");
+  await result(await print.POST(request(ownerToken, paidPrintRequest)), 409);
+  providerPaymentStatus = "captured";
+  assert.equal((await result(await checkoutRoute.POST(request(buyerToken, checkPayment)))).paid, true);
+} finally {
+  globalThis.fetch = originalFetch;
+}
+assert.equal((await paymentWebhook.POST(capturedPayment(400))).status, 204);
+assert.equal((await paymentWebhook.POST(capturedPayment(400))).status, 204);
+assert.equal((await getDoc(onlineDoc)).get("paymentStatus"), "paid_online");
+await result(await print.POST(request(ownerToken, { ...paidPrintRequest, colorType: "color" })), 409);
+const paidAttempts = await Promise.all([1, 2].map(() => print.POST(request(ownerToken, paidPrintRequest))));
+assert.deepEqual(paidAttempts.map((attempt) => attempt.status).sort(), [200, 409]);
+const paidJob = await result(paidAttempts.find((attempt) => attempt.ok)!);
+assert.equal(paidJob.options.orientation, "landscape");
+assert.deepEqual(paidJob.options.size, { width: 148, height: 210 });
+assert.equal(paidJob.options.colorType, "grayscale");
+const paidPayload = JSON.stringify({ call: "print", params: { printer: { name: printer },
+  options: { ...qzDefaults, ...paidJob.options }, data: paidJob.data }, timestamp: Date.now() });
+assert.equal((await sign.POST(request(ownerToken, { shopId, payload: paidPayload, attemptId: paidJob.id }))).status, 200);
+await result(await print.PATCH(request(ownerToken, {
+  orderId: onlineOrder.orderId, attemptId: paidJob.id, submitted: 1, acknowledgement: "sent",
+}, "PATCH")));
+await result(await ready.POST(request(ownerToken, { orderId: onlineOrder.orderId, confirmed: true })));
+await result(await cleanup.POST(request(ownerToken, { orderId: onlineOrder.orderId })));
+for (const path of [sourcePath, printReadyPath]) assert.equal((await adminStorage.bucket().file(path).exists())[0], false);
+
+console.log("PaperFlow emulator smoke test passed, including payment verification, paid layout pricing and duplicate print prevention.");
 process.exit(0);

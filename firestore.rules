@@ -44,7 +44,8 @@ service cloud.firestore {
       allow list: if admin() || owner(resource.data.shopId);
       allow update: if (admin() || owner(resource.data.shopId)) && (
         (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['paymentStatus']) &&
-          request.resource.data.paymentStatus == 'paid_offline' && resource.data.status != 'completed')
+          request.resource.data.paymentStatus == 'paid_offline' && resource.data.status != 'completed' &&
+          resource.data.get('paymentMode', '') != 'online' && resource.data.get('paymentStatus', '') != 'paid_online')
       );
     }
   }

@@ -1,6 +1,7 @@
 import { adminDb } from "@/lib/firebase-admin";
 import { collections } from "@/lib/collections";
 import { apiError, documentId, RequestError } from "@/lib/server-access";
+import { razorpayConfig } from "@/lib/print-payments";
 
 export async function GET(_request: Request, context: { params: Promise<{ shopId: string }> }) {
   try {
@@ -14,6 +15,7 @@ export async function GET(_request: Request, context: { params: Promise<{ shopId
       rateColor: shop.rateColor ?? shop.rate_color ?? 10,
       duplexDiscount: shop.duplexDiscount ?? shop.duplex_discount ?? 0.15,
       officeConversion: !!process.env.PAPERFLOW_CONVERTER_URL,
+      onlineCheckout: razorpayConfig()?.shopId === id,
     }, { headers: { "Cache-Control": "no-store" } });
   } catch (error) { return apiError(error); }
 }

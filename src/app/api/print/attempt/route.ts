@@ -12,13 +12,22 @@ const duration = 5 * 60_000;
 
 export async function POST(request: Request) {
   try {
-    const { orderId, printer, confirmRetry, colorType, layout: input } = await request.json();
+    const { orderId, printer, confirmRetry, colorType, automatic, layout: input } = await request.json();
     const layout = input == null ? null : parsePrintLayout(input);
     if (input != null && !layout) throw new RequestError(400, "Check the paper size and page layout.");
     if (colorType !== undefined && colorType !== "grayscale" && colorType !== "color") {
       throw new RequestError(400, "Choose Black & white or Color.");
     }
     const { ref, order, user } = await requireOrder(request, orderId);
+    if ((order.paymentMode === "online" || automatic === true) && order.paymentStatus !== "paid_online") {
+      throw new RequestError(409, "Payment must be captured before printing.");
+    }
+    if (order.paymentMode === "online" && (input != null || colorType !== undefined)) {
+      throw new RequestError(409, "Use the settings the customer paid for.");
+    }
+    if (automatic === true && (order.paymentMode !== "online" || order.printAttempt)) {
+      throw new RequestError(409, "This order is unavailable for automatic printing.");
+    }
     if (typeof printer !== "string" || !printer.trim() || printer.length > 255) {
       throw new RequestError(400, "Choose an installed printer.");
     }
@@ -31,7 +40,7 @@ export async function POST(request: Request) {
       colorType: colorType ?? (order.color === "color" ? "color" : "grayscale"),
       duplex: order.sides === "duplex" ? "long-edge" : "one-sided",
       jobName: `PaperFlow ${String(order.ticketNumber).slice(0, 50)} ${id.slice(0, 8)}`,
-      ...(layout ? layoutPrintOptions(layout) : {}),
+      ...(layout ? layoutPrintOptions(layout) : order.printPaper ?? {}),
     };
     if (!Number.isInteger(options.copies) || options.copies < 1 || options.copies > 100) {
       throw new RequestError(409, "This order has an invalid copy count.");
@@ -64,6 +73,16 @@ export async function POST(request: Request) {
     await adminDb.runTransaction(async (tx) => {
       const current = (await tx.get(ref)).data();
       if (current?.status !== "queued") throw new RequestError(409, "This order is no longer queued.");
+      if ((current.paymentMode === "online" || automatic === true) && current.paymentStatus !== "paid_online") {
+        throw new RequestError(409, "Payment must be captured before printing.");
+      }
+      if (automatic === true) {
+        if (current.printAttempt) throw new RequestError(409, "This order already has a print attempt.");
+        const shop = (await tx.get(adminDb.collection(collections.shops).doc(order.shopId))).data();
+        if (!shop || shop.isBlocked || shop.is_blocked || !(shop.isOpen ?? shop.is_open ?? true)) {
+          throw new RequestError(409, "Open the shop to resume automatic printing.");
+        }
+      }
       if (current.printAttempt?.state === "active" && current.printAttempt.expiresAt > Date.now()) {
         throw new RequestError(409, "This order already has a print attempt in progress.");
       }

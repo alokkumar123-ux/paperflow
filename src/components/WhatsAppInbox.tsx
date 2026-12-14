@@ -1,8 +1,8 @@
 "use client";
 
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { collection, limit, onSnapshot, orderBy, query } from "firebase/firestore";
-import { ArrowLeft, ArrowUpRight, FileText, Image as ImageIcon, Loader2, MessageCircle, Printer, Trash2 } from "lucide-react";
+import { ArrowLeft, ArrowUpRight, FileText, Image as ImageIcon, Loader2, MessageCircle, Printer, Trash2, UserRound } from "lucide-react";
 import { db } from "@/lib/firebase";
 import { authFetch, authPost } from "@/lib/auth-fetch";
 import { collections } from "@/lib/collections";
@@ -16,7 +16,7 @@ const secondary = "inline-flex items-center justify-center gap-2 rounded-lg bord
 
 interface Attachment {
   id: string;
-  status: "ready" | "unsupported" | "discarding";
+  status: "ready" | "unsupported" | "discarding" | "converted";
   name: string;
   sender: string;
   senderName: string;
@@ -26,17 +26,46 @@ interface Attachment {
   format?: "pdf" | "image";
   totalPages?: number;
   error?: string;
+  ticketNumber?: string;
 }
 
+type Conversation = { sender: string; name: string; files: Attachment[] };
 type OrderResult = { orderId: string; ticketNumber: string };
 type Rates = { rateBw: number; rateColor: number; duplexDiscount: number };
 
+function groupConversations(items: Attachment[]) {
+  const conversations = new Map<string, Conversation>();
+  for (const file of [...items].sort((first, second) => first.sentAt - second.sentAt)) {
+    const existing = conversations.get(file.sender);
+    if (existing) {
+      existing.files.push(file);
+      if (file.senderName) existing.name = file.senderName;
+    } else {
+      conversations.set(file.sender, { sender: file.sender, name: file.senderName || file.sender, files: [file] });
+    }
+  }
+  return [...conversations.values()].sort((first, second) => second.files.at(-1)!.sentAt - first.files.at(-1)!.sentAt);
+}
+
+const shortDate = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" });
+const fileTime = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
+const longDate = new Intl.DateTimeFormat(undefined, { dateStyle: "long" });
+
+function SenderAvatar({ name, sender }: Pick<Conversation, "name" | "sender">) {
+  const initials = name === sender ? "" : name.split(/\s+/).slice(0, 2).map((word) => Array.from(word)[0]).join("").toUpperCase();
+  return <span aria-hidden="true" className="grid size-10 shrink-0 place-items-center rounded-full bg-emerald-100 text-xs font-black text-emerald-900">
+    {initials || <UserRound size={17} />}
+  </span>;
+}
+
 export function useWhatsAppInbox(shopId: string | undefined) {
-  const [items, setItems] = useState<Attachment[]>([]);
+  const [snapshotState, setSnapshotState] = useState<{ shopId: string; items: Attachment[]; hasMore: boolean }>();
+  const items = snapshotState?.shopId === shopId ? snapshotState?.items ?? [] : [];
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [retry, setRetry] = useState(0);
   const [pageSize, setPageSize] = useState(25);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [connection, setConnection] = useState<{ shopId: string; configured: boolean; number?: string; signup: WhatsAppSignup | null }>();
   const currentConnection = connection?.shopId === shopId ? connection : undefined;
 
@@ -54,19 +83,27 @@ export function useWhatsAppInbox(shopId: string | undefined) {
     setError("");
     const list = collection(db, collections.whatsappInbox, shopId, collections.whatsappAttachments);
     return onSnapshot(query(list, orderBy("receivedAt", "desc"), limit(pageSize)), (snapshot) => {
-      setItems(snapshot.docs.map((doc) => ({ ...doc.data(), id: doc.id } as Attachment)));
+      const files = snapshot.docs.map((doc) => ({ ...doc.data(), id: doc.id } as Attachment));
+      setSnapshotState({
+        shopId,
+        items: files.filter((file) => file.sender && file.name && Number.isFinite(file.sentAt)),
+        hasMore: snapshot.size === pageSize,
+      });
       setLoading(false);
+      setLoadingMore(false);
     }, () => {
       setLoading(false);
+      setLoadingMore(false);
       setError("Couldn’t load WhatsApp files. Try again.");
     });
   }, [shopId, retry, pageSize]);
 
-  return { items, loading, error, connection: currentConnection, hasMore: items.length === pageSize,
+  return { items, loading, error, connection: currentConnection, loadingMore,
+    hasMore: snapshotState?.shopId === shopId && !!snapshotState?.hasMore,
     setConnectedNumber: (number: string) => setConnection((current) =>
       current?.shopId === shopId && current ? { ...current, configured: true, number } : current),
     retry: () => { setLoading(true); setRetry((value) => value + 1); },
-    loadMore: () => setPageSize((value) => value + 25) };
+    loadMore: () => { setLoadingMore(true); setPageSize((value) => value + 25); } };
 }
 
 export default function WhatsAppInbox({ shopId, inbox, rates, onCreated }: {
@@ -75,8 +112,11 @@ export default function WhatsAppInbox({ shopId, inbox, rates, onCreated }: {
   rates: Rates;
   onCreated: (order: OrderResult) => void;
 }) {
+  const [sender, setSender] = useState<string>();
   const [selectedId, setSelectedId] = useState<string>();
-  const selected = inbox.items.find((item) => item.id === selectedId);
+  const conversations = useMemo(() => groupConversations(inbox.items), [inbox.items]);
+  const active = conversations.find((conversation) => conversation.sender === sender);
+  const selected = active?.files.find((file) => file.id === selectedId && file.status !== "converted");
   const connection = inbox.connection;
 
   return (
@@ -105,31 +145,108 @@ export default function WhatsAppInbox({ shopId, inbox, rates, onCreated }: {
             ? connection.signup ? "Have your WhatsApp Business phone ready to approve the connection." : "WhatsApp signup hasn’t been enabled for this shop."
             : "New PDFs and photos sent to the connected shop number will appear here."}</p>
         </div> : (
-          <div className="grid lg:grid-cols-[minmax(250px,320px)_minmax(0,1fr)]">
-            <div className={`min-w-0 border-neutral-200 lg:block lg:border-r ${selected ? "hidden" : ""}`}>
-              <ul aria-label="Incoming files" className="divide-y divide-neutral-100 lg:max-h-[44rem] lg:overflow-auto">
-                {inbox.items.map((item) => {
-                  const Icon = item.format === "image" ? ImageIcon : FileText;
-                  return <li key={item.id}>
-                    <button type="button" aria-pressed={selected?.id === item.id} onClick={() => setSelectedId(item.id)}
-                      className={`flex w-full items-start gap-3 border-l-4 px-4 py-3.5 text-left transition-colors hover:bg-emerald-50/60 ${selected?.id === item.id ? "border-emerald-700 bg-emerald-50" : "border-transparent"}`}>
-                      <span className="rounded-lg bg-emerald-50 p-2 text-emerald-800"><Icon size={18} /></span>
+          <div className="grid h-[clamp(30rem,72dvh,48rem)] min-w-0 lg:grid-cols-[minmax(15rem,19rem)_minmax(0,1fr)]">
+            <aside aria-label="Conversations" className={`min-h-0 min-w-0 overflow-y-auto border-neutral-200 lg:block lg:border-r ${active ? "hidden" : ""}`}>
+              <ul className="divide-y divide-neutral-100">
+                {conversations.map((conversation) => {
+                  const latest = conversation.files.at(-1)!;
+                  return <li key={conversation.sender}>
+                    <button type="button" aria-pressed={active?.sender === conversation.sender}
+                      onClick={() => { setSender(conversation.sender); setSelectedId(undefined); }}
+                      className="flex w-full items-center gap-3 border-l-4 border-transparent px-3 py-3 text-left hover:bg-emerald-50 aria-pressed:border-emerald-800 aria-pressed:bg-emerald-50">
+                      <SenderAvatar name={conversation.name} sender={conversation.sender} />
                       <span className="min-w-0 flex-1">
-                        <span title={item.name} className="block truncate text-sm font-bold">{item.name}</span>
-                        <span className="mt-0.5 block truncate text-xs text-neutral-600">{item.senderName || item.sender}</span>
-                        <span className="mt-1 block text-xs text-neutral-600">{item.status === "unsupported" ? "Needs a new file" : new Date(item.sentAt).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })}</span>
+                        <span className="flex items-center justify-between gap-2">
+                          <span className="truncate text-sm font-black">{conversation.name}</span>
+                          <time className="shrink-0 text-xs text-neutral-600" dateTime={new Date(latest.sentAt).toISOString()}>{shortDate.format(latest.sentAt)}</time>
+                        </span>
+                        <span className="mt-1 block truncate text-xs text-neutral-600">{conversation.files.length} {conversation.files.length === 1 ? "file" : "files"} · {latest.name}</span>
                       </span>
                     </button>
                   </li>;
                 })}
               </ul>
-              {inbox.hasMore && <button type="button" onClick={inbox.loadMore} className="w-full border-t p-3 text-sm font-bold hover:bg-neutral-50">Load more files</button>}
-            </div>
-            {selected ? <AttachmentReview key={selected.id} item={selected} shopId={shopId} rates={rates} onCreated={onCreated} onBack={() => setSelectedId(undefined)} />
-              : <div className="hidden min-h-[24rem] place-content-center p-8 text-center text-sm text-neutral-600 lg:grid">Select a file to see its preview and print settings.</div>}
+              {inbox.hasMore && <button type="button" disabled={inbox.loadingMore} onClick={inbox.loadMore} className="w-full border-t p-3 text-sm font-bold hover:bg-neutral-50 disabled:opacity-60">{inbox.loadingMore ? "Loading…" : "Load older files"}</button>}
+            </aside>
+            {active ? (
+              <section aria-label={`Conversation with ${active.name}`} className="flex min-h-0 min-w-0 flex-col">
+                <header className="flex shrink-0 items-center gap-3 border-b border-neutral-200 bg-white px-4 py-3">
+                  <button type="button" onClick={() => { setSender(undefined); setSelectedId(undefined); }} aria-label="Back to conversations" className={`${secondary} lg:hidden`}><ArrowLeft size={16} /></button>
+                  <SenderAvatar name={active.name} sender={active.sender} />
+                  <div className="min-w-0">
+                    <h3 className="truncate text-sm font-black">{active.name}</h3>
+                    {active.name !== active.sender && <p className="truncate text-xs text-neutral-600">{active.sender}</p>}
+                  </div>
+                </header>
+                {selected ? (
+                  <div className="min-h-0 flex-1 overflow-y-auto">
+                    <AttachmentReview key={selected.id} item={selected} shopId={shopId} rates={rates}
+                      onCreated={(order) => { setSelectedId(undefined); onCreated(order); }} onBack={() => setSelectedId(undefined)} />
+                  </div>
+                ) : <ConversationFiles key={active.sender} conversation={active} inbox={inbox} onSelect={setSelectedId} />}
+              </section>
+            ) : <div className="hidden place-content-center bg-[#f7f4ec] p-8 text-center text-sm text-neutral-700 lg:grid">
+              <MessageCircle aria-hidden="true" size={32} className="mx-auto mb-3 text-emerald-800" />
+              Choose a conversation to see the files that sender shared.
+            </div>}
           </div>
         )}
     </section>
+  );
+}
+
+function ConversationFiles({ conversation, inbox, onSelect }: {
+  conversation: Conversation; inbox: ReturnType<typeof useWhatsAppInbox>; onSelect: (id: string) => void;
+}) {
+  const scroller = useRef<HTMLDivElement>(null);
+  const followLatest = useRef(true);
+  const latestId = conversation.files.at(-1)?.id;
+
+  useEffect(() => {
+    const pane = scroller.current;
+    if (pane && followLatest.current) pane.scrollTop = pane.scrollHeight;
+  }, [latestId]);
+
+  return (
+    <div ref={scroller} onScroll={(event) => {
+      const pane = event.currentTarget;
+      followLatest.current = pane.scrollHeight - pane.clientHeight - pane.scrollTop < 48;
+    }} className="min-h-0 flex-1 overflow-y-auto bg-[#f7f4ec] px-4 py-5 sm:px-7">
+      {inbox.hasMore && <button type="button" disabled={inbox.loadingMore} onClick={inbox.loadMore}
+        className={`${secondary} mx-auto mb-4 flex bg-white`}>{inbox.loadingMore ? "Loading…" : "Load older files"}</button>}
+      <ol className="space-y-3" aria-label="Shared files">
+        {conversation.files.map((file, index) => {
+          const date = longDate.format(file.sentAt);
+          const previous = conversation.files[index - 1];
+          const Icon = file.format === "image" ? ImageIcon : FileText;
+          return <li key={file.id}>
+            {(!previous || longDate.format(previous.sentAt) !== date) &&
+              <p className="mx-auto mb-3 w-fit rounded-full bg-white px-3 py-1 text-xs font-semibold text-neutral-600">{date}</p>}
+            <div className="max-w-md rounded-xl rounded-tl-sm border border-neutral-200 bg-white p-3 shadow-sm">
+              {file.status === "converted" ? (
+                <div className="flex items-start gap-3">
+                  <span className="rounded-lg bg-emerald-100 p-2 text-emerald-900"><Icon aria-hidden="true" size={18} /></span>
+                  <div className="min-w-0">
+                    <p className="break-words text-sm font-bold">{file.name}</p>
+                    <p className="mt-0.5 text-xs font-semibold text-emerald-800">Order created{file.ticketNumber ? ` · ${file.ticketNumber}` : ""}</p>
+                  </div>
+                </div>
+              ) : (
+                <button type="button" onClick={() => onSelect(file.id)} className="flex w-full items-start gap-3 rounded-lg bg-neutral-100 p-2 text-left hover:bg-emerald-50">
+                  <span className="rounded-lg bg-emerald-100 p-2 text-emerald-900"><Icon aria-hidden="true" size={18} /></span>
+                  <span className="min-w-0">
+                    <span className="block break-words text-sm font-bold">{file.name}</span>
+                    <span className="mt-0.5 block text-xs text-neutral-600">{file.status === "ready" ? "Review file" : file.status === "unsupported" ? "Needs a new file" : "Removal pending"}</span>
+                  </span>
+                </button>
+              )}
+              {file.caption && <p className="mt-2 whitespace-pre-wrap break-words text-sm text-neutral-800">{file.caption}</p>}
+              <time className="mt-2 block text-right text-xs text-neutral-600" dateTime={new Date(file.sentAt).toISOString()}>{fileTime.format(file.sentAt)}</time>
+            </div>
+          </li>;
+        })}
+      </ol>
+    </div>
   );
 }
 
@@ -198,7 +315,7 @@ function AttachmentReview({ item, shopId, rates, onCreated, onBack }: {
 
   return (
     <div className="min-w-0 space-y-4 p-4 sm:p-5">
-      <button type="button" onClick={onBack} className={`${secondary} lg:hidden`}><ArrowLeft size={16} /> Back to inbox</button>
+      <button type="button" onClick={onBack} className={secondary}><ArrowLeft size={16} /> Back to files</button>
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0 flex-1">
           <h3 className="break-words text-lg font-black">{item.name}</h3>

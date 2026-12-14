@@ -87,7 +87,10 @@ export async function POST(request: Request) {
         files: [{ name: item.name, path: item.path, size: item.size, format: item.format,
           totalPages: item.totalPages, pageCount: selection.pageCount, pageRange: item.format === "pdf" ? selection.pageRange : "" }],
       });
-      tx.set(ref, { status: "converted", closedAt: FieldValue.serverTimestamp(), orderId: orderRef.id });
+      tx.update(ref, {
+        status: "converted", closedAt: FieldValue.serverTimestamp(), orderId: orderRef.id, ticketNumber: ticket.ticketNumber,
+        path: FieldValue.delete(),
+      });
       return ticket;
     });
     return Response.json({ orderId: orderRef.id, ...result });

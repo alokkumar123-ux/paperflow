@@ -27,7 +27,9 @@ import {
   Lock,
 } from "lucide-react";
 import PdfPageSelectorModal from "@/components/PdfPageSelectorModal";
-import { calculatePrice, formatFileSize, parsePageRange } from "@/lib/utils";
+import PrintLayoutDialog from "@/components/PrintLayoutDialog";
+import type { PrintLayout } from "@/lib/print-layout";
+import { calculatePrice, formatFileSize, getSelectedPageNumbers, parsePageRange } from "@/lib/utils";
 
 interface ShopData {
   id: string;
@@ -38,6 +40,7 @@ interface ShopData {
   isOpen: boolean;
   isBlocked?: boolean;
   officeConversion?: boolean;
+  onlineCheckout?: boolean;
 }
 
 interface UploadedFileItem {
@@ -68,6 +71,8 @@ export default function ShopCustomerPage({
   const [fileList, setFileList] = useState<UploadedFileItem[]>([]);
   const [activePdfModalItem, setActivePdfModalItem] = useState<UploadedFileItem | null>(null);
   const [isDetectingFiles, setIsDetectingFiles] = useState(false);
+  const [editingLayout, setEditingLayout] = useState(false);
+  const [printLayout, setPrintLayout] = useState<PrintLayout>();
 
   // Print Specifications
   const [colorMode, setColorMode] = useState<"bw" | "color">("bw");
@@ -134,6 +139,7 @@ export default function ShopCustomerPage({
         });
       }
       setFileList((prev) => [...prev, ...newItems]);
+      setPrintLayout(undefined);
     } catch (error) {
       setFileError(error instanceof Error ? error.message : "Could not read this document.");
     } finally {
@@ -142,10 +148,12 @@ export default function ShopCustomerPage({
   };
 
   const removeFile = (id: string) => {
+    setPrintLayout(undefined);
     setFileList((prev) => prev.filter((item) => item.id !== id));
   };
 
   const updateFilePageRange = (id: string, rangeStr: string) => {
+    setPrintLayout(undefined);
     setFileList((prev) =>
       prev.map((item) => {
         if (item.id !== id) return item;
@@ -156,7 +164,11 @@ export default function ShopCustomerPage({
   };
 
   // Aggregate totals
-  const totalPages = fileList.reduce((acc, item) => acc + item.pageCount, 0) || 1;
+  const totalPages = fileList.reduce((total, item, index) => {
+    if (!printLayout?.edits?.[index]) return total + item.pageCount;
+    return total + getSelectedPageNumbers(item.pageRange, item.totalPages)
+      .filter((page) => !printLayout.edits?.[index]?.[page]?.removed).length;
+  }, 0);
   const totalBytes = fileList.reduce((acc, item) => acc + item.size, 0);
 
   const currentRateBw = shop?.rateBw ?? 2.0;
@@ -175,7 +187,7 @@ export default function ShopCustomerPage({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!shop || submitting.current) return;
+    if (!shop || submitting.current || isDetectingFiles) return;
     if (shop.isBlocked) {
       alert("This print shop is currently suspended by the administrator.");
       return;
@@ -194,7 +206,7 @@ export default function ShopCustomerPage({
     try {
       if (totalBytes > 50 * 1024 * 1024) throw new Error("Keep each order under 50 MB.");
       const user = await customer();
-      const key = JSON.stringify([shop.id, user.uid, colorMode, sides, copies, notes,
+      const key = JSON.stringify([shop.id, user.uid, colorMode, sides, copies, notes, printLayout,
         fileList.map(({ id, pageRange }) => [id, pageRange])]);
       if (pendingUpload.current?.key !== key) {
         pendingUpload.current = { key, id: crypto.randomUUID(), files: [] };
@@ -219,9 +231,10 @@ export default function ShopCustomerPage({
         uploadedResults.push({ name: item.name, path, pageRange: item.pageRange });
       }
 
-      setUploadStatus("Creating your print ticket…");
+      setUploadStatus(printLayout ? "Preparing your edited pages…" : "Creating your print ticket…");
       const response = await authPost("/api/orders/create", {
         shopId: shop.id, submissionId, files: uploadedResults, color: colorMode, sides, copies, notes,
+        layout: printLayout, online: shop.onlineCheckout,
       });
       const { orderId: finalOrderId } = await response.json();
       setUploadProgress(100);
@@ -697,7 +710,7 @@ export default function ShopCustomerPage({
                 Price Breakdown
               </div>
               <span className="font-mono text-[10px] bg-white/20 px-2 py-0.5 rounded border border-white/30 font-bold">
-                PAY AT COUNTER
+                {shop.onlineCheckout ? "PAY ONLINE" : "PAY AT COUNTER"}
               </span>
             </div>
 
@@ -733,7 +746,7 @@ export default function ShopCustomerPage({
                   <div className="text-[11px] font-mono font-bold text-neutral-500 uppercase">
                     Total Due
                   </div>
-                  <div className="text-[10px] text-neutral-400">Cash upon collection</div>
+                  <div className="text-[10px] text-neutral-500">{shop.onlineCheckout ? "Final price shown before payment" : "Cash upon collection"}</div>
                 </div>
                 <div className="text-3xl font-black text-[#e75325] font-mono tracking-tight">
                   ₹{priceDetails.total.toFixed(2)}
@@ -741,10 +754,15 @@ export default function ShopCustomerPage({
               </div>
 
               {/* Submit Button */}
-              <div className="pt-3">
+              <div className="space-y-2 pt-3">
+                {fileList.length > 0 && <button type="button" disabled={isSubmitting || isDetectingFiles}
+                  onClick={() => setEditingLayout(true)}
+                  className="flex w-full items-center justify-center gap-2 rounded-xl border-2 border-neutral-800 bg-white px-4 py-2.5 text-sm font-bold hover:bg-neutral-50 disabled:opacity-50">
+                  <Eye size={16} /> {printLayout ? "Edit saved layout" : "Preview and edit layout"}
+                </button>}
                 <button
                   type="submit"
-                  disabled={isSubmitting || fileList.length === 0}
+                  disabled={isSubmitting || isDetectingFiles || totalPages === 0}
                   className={`w-full py-3.5 px-4 rounded-xl font-black text-sm text-white border-2 border-[#191919] transition-all flex items-center justify-center gap-2 cursor-pointer ${fileList.length === 0
                     ? "bg-neutral-300 text-neutral-500 border-neutral-400 cursor-not-allowed shadow-none"
                     : isSubmitting
@@ -762,7 +780,7 @@ export default function ShopCustomerPage({
                   ) : (
                     <>
                       <CheckCircle className="w-4 h-4" />
-                      Submit
+                      {shop.onlineCheckout ? "Continue to payment" : "Submit"}
                     </>
                   )}
                 </button>
@@ -776,6 +794,19 @@ export default function ShopCustomerPage({
         </form>
         )}
       </main>
+
+      {editingLayout && fileList.length > 0 && (
+        <PrintLayoutDialog ticketNumber={shop.name} files={fileList.map((item) => item.name)}
+          localFiles={fileList} savedLayout={printLayout} initialIndex={0}
+          jobSummary={`${copies} ${copies === 1 ? "copy" : "copies"} · ${sides === "duplex" ? "Double-sided" : "Single-sided"}`}
+          orderColor={colorMode === "color" ? "color" : "grayscale"}
+          onClose={() => setEditingLayout(false)}
+          onPrint={(layout, color) => {
+            setPrintLayout(layout);
+            setColorMode(color === "color" ? "color" : "bw");
+            setEditingLayout(false);
+          }} />
+      )}
 
       {/* Visual PDF Page Selector Modal */}
       {activePdfModalItem && (

@@ -4,6 +4,7 @@ export const collections = {
   counters: "paperflow_counters",
   admins: "paperflow_admins",
   printAttempts: "paperflow_print_attempts",
+  printPayments: "paperflow_print_payments",
   whatsappInbox: "paperflow_whatsapp_inbox",
   whatsappAttachments: "paperflow_whatsapp_attachments",
   whatsappConnections: "paperflow_whatsapp_connections",

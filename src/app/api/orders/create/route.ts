@@ -5,17 +5,34 @@ import { shopObject } from "@/lib/order-files";
 import { writePrintOrder, type PrintOrderFile } from "@/lib/create-print-order";
 import { selectedPrintPages } from "@/lib/order-selection";
 import { PDFDocument } from "pdf-lib";
+import { randomUUID } from "node:crypto";
+import { layoutPrintOptions, parsePrintLayout } from "@/lib/print-layout";
+import { hasPrintablePages, makeLaidOutDocument } from "@/lib/laid-out-document";
+import { amountInPaise, razorpayConfig } from "@/lib/print-payments";
+import { calculatePrice, getSelectedPageNumbers } from "@/lib/utils";
+import type { DocumentReference } from "firebase-admin/firestore";
+
+export const maxDuration = 60;
 
 interface IncomingFile { path: string; name: string; pageRange?: string }
 
 export async function POST(request: Request) {
+  const renderedPaths: string[] = [];
+  let saved = false;
+  let renderShopId = "";
+  let committing: DocumentReference | undefined;
   try {
     const user = await requireUser(request);
     const body = await request.json();
     const shopId = documentId(body.shopId);
+    renderShopId = shopId;
     const submissionId = documentId(body.submissionId);
     const copies = Number(body.copies);
     const { color, sides } = body;
+    const layout = body.layout == null ? null : parsePrintLayout(body.layout);
+    if (body.layout != null && !layout) throw new RequestError(400, "Check your print layout and try again.");
+    const online = razorpayConfig()?.shopId === shopId;
+    if (body.online === true && !online) throw new RequestError(409, "Online payment is unavailable. Reload the shop page.");
     if (!Number.isInteger(copies) || copies < 1 || copies > 100 ||
         !["bw", "color"].includes(color) || !["single", "duplex"].includes(sides) ||
         !Array.isArray(body.files) || body.files.length < 1 || body.files.length > maxFiles) {
@@ -27,7 +44,7 @@ export async function POST(request: Request) {
     const existing = (await orderRef.get()).data();
     if (existing) {
       if (existing.shopId !== shopId) throw new RequestError(409, "This submission was already used.");
-      return Response.json({ orderId: orderRef.id, ticketNumber: existing.ticketNumber, amount: existing.amount });
+      return Response.json({ orderId: orderRef.id, ticketNumber: existing.ticketNumber, amount: existing.amount, paymentMode: existing.paymentMode });
     }
     const shop = (await shopRef.get()).data();
     if (!shop || shop.isBlocked || shop.is_blocked || !(shop.isOpen ?? shop.is_open ?? true)) {
@@ -76,22 +93,71 @@ export async function POST(request: Request) {
       files.push({ name, path: incoming.path, size, format, totalPages, pageCount: selection.pageCount,
         pageRange: format === "pdf" ? selection.pageRange : "" });
     }
+    let printFiles = files;
+    if (layout) {
+      if (Object.keys(layout.backgroundMasks ?? {}).some((index) => files[Number(index)]?.format !== "image")) {
+        throw new RequestError(400, "Background removal is available for photos.");
+      }
+      const selectedCounts = files.map((file, index) => getSelectedPageNumbers(file.pageRange, file.totalPages)
+        .filter((page) => !layout.edits?.[index]?.[page]?.removed).length);
+      if (selectedCounts.reduce((total, count) => total + count, 0) > 500) {
+        throw new RequestError(422, "Split an edited layout of more than 500 pages into smaller orders.");
+      }
+      printFiles = [];
+      const renderId = randomUUID();
+      for (const [index, file] of files.entries()) {
+        if (!await hasPrintablePages(file, shopId, layout, index)) continue;
+        const bytes = await makeLaidOutDocument(files, shopId, layout, false, index);
+        if (bytes.length > maxFileBytes) throw new RequestError(422, "The edited file exceeds 20 MB. Print fewer pages in one order.");
+        const path = prefix + "prepared/" + renderId + "/" + index + ".pdf";
+        renderedPaths.push(path);
+        await shopObject(path, shopId).save(Buffer.from(bytes), {
+          resumable: false, metadata: { contentType: "application/pdf", cacheControl: "private, no-store" },
+        });
+        const pageCount = selectedCounts[index];
+        printFiles.push({ name: file.name.replace(/\.[^.]+$/, "") + ".pdf", path, format: "pdf", size: bytes.length,
+          pageCount, totalPages: pageCount, pageRange: "" });
+      }
+      if (!printFiles.length) throw new RequestError(422, "Keep at least one page in your print layout.");
+    }
+
     const counter = adminDb.collection(collections.counters).doc(`shop_${shopId}`);
+    committing = orderRef;
     const result = await adminDb.runTransaction(async (tx) => {
       const [known, currentShop, sequence] = await Promise.all([tx.get(orderRef), tx.get(shopRef), tx.get(counter)]);
       if (known.exists) {
         if (known.get("shopId") !== shopId) throw new RequestError(409, "This submission was already used.");
-        return { ticketNumber: known.get("ticketNumber"), amount: known.get("amount") };
+        return { ticketNumber: known.get("ticketNumber"), amount: known.get("amount"), paymentMode: known.get("paymentMode"), created: false };
       }
       const shop = currentShop.data();
       if (!shop || shop.isBlocked || shop.is_blocked || !(shop.isOpen ?? shop.is_open ?? true)) {
         throw new RequestError(409, "This print shop is currently closed.");
       }
-      return writePrintOrder(tx, orderRef, counter, sequence.get("current"), shop, {
-        shopId, customerUid: user.uid, files, copies, color, sides,
+      const totalPages = printFiles.reduce((total, file) => total + file.pageCount, 0);
+      const amount = amountInPaise(calculatePrice(shop.rateBw ?? shop.rate_bw ?? 2, shop.rateColor ?? shop.rate_color ?? 10,
+        shop.duplexDiscount ?? 0.15, color, sides, totalPages, copies).total);
+      if (online && (!Number.isSafeInteger(amount) || amount < 100)) {
+        throw new RequestError(422, "Online payments require a total of at least ₹1.");
+      }
+      const ticket = writePrintOrder(tx, orderRef, counter, sequence.get("current"), shop, {
+        shopId, customerUid: user.uid, files: printFiles, copies, color, sides,
+        ...(online && { paymentMode: "online" }),
+        ...(layout && { printPaper: layoutPrintOptions(layout), sourcePaths: files.map((file) => file.path) }),
         notes: typeof body.notes === "string" ? body.notes.trim().slice(0, 500) : "",
       });
+      return { ...ticket, paymentMode: online ? "online" : undefined, created: true };
     });
-    return Response.json({ orderId: orderRef.id, ...result });
+    saved = result.created;
+    committing = undefined;
+    return Response.json({ orderId: orderRef.id, ticketNumber: result.ticketNumber, amount: result.amount, paymentMode: result.paymentMode });
   } catch (error) { return apiError(error); }
+  finally {
+    if (!saved && renderedPaths.length) {
+      // A network error after Firestore commits must not remove the paid order's files.
+      const committed = committing && await committing.get().catch(() => null);
+      if (committed !== null && !committed?.get("files")?.some((file: PrintOrderFile) => renderedPaths.includes(file.path))) {
+        await Promise.allSettled(renderedPaths.map((path) => shopObject(path, renderShopId).delete({ ignoreNotFound: true })));
+      }
+    }
+  }
 }

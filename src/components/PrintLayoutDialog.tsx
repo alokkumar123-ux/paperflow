@@ -16,7 +16,9 @@ import type { PrintOptions } from "@/lib/print-options";
 import { getSelectedPageNumbers } from "@/lib/utils";
 
 interface Props {
-  orderId: string;
+  orderId?: string;
+  localFiles?: { file: File; pageRange: string }[];
+  savedLayout?: PrintLayout;
   ticketNumber: string;
   files: string[];
   initialIndex: number;
@@ -59,8 +61,8 @@ function layoutArtwork(source: Preview, crop: PageRect, frame: PageRect, rotatio
   );
 }
 
-export default function PrintLayoutDialog({ orderId, ticketNumber, files, initialIndex, jobSummary, orderColor, onClose, onPrint }: Props) {
-  const [layout, setLayout] = useState(initialPrintLayout);
+export default function PrintLayoutDialog({ orderId, localFiles, savedLayout, ticketNumber, files, initialIndex, jobSummary, orderColor, onClose, onPrint }: Props) {
+  const [layout, setLayout] = useState(savedLayout ?? initialPrintLayout);
   const [colorType, setColorType] = useState(orderColor);
   const [index, setIndex] = useState(initialIndex);
   const [position, setPosition] = useState(0);
@@ -88,6 +90,28 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
   const area = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
+    if (!localFiles || !savedLayout?.backgroundMasks || !Object.keys(savedLayout.backgroundMasks).length) return;
+    let active = true;
+    setProcessingBackground(true);
+    async function restorePreviews() {
+      const restored: typeof cutouts = {};
+      for (const [fileIndex, mask] of Object.entries(savedLayout?.backgroundMasks ?? {})) {
+        if (!active) return;
+        const index = Number(fileIndex);
+        const source = localFiles?.[index];
+        if (!source) continue;
+        const preview = await preparePhoto(source.file, mask, savedLayout?.photoBackgrounds?.[index] ?? "", "image/png", 1600);
+        restored[index] = { mask, url: await photoDataUrl(preview), automatic: mask, model: "" };
+      }
+      if (active) setCutouts(restored);
+    }
+    void restorePreviews()
+      .catch(() => { if (active) setBackgroundError("Couldn’t restore the edited photo preview. Reopen the layout to try again."); })
+      .finally(() => { if (active) setProcessingBackground(false); });
+    return () => { active = false; };
+  }, [localFiles, savedLayout]);
+
+  useEffect(() => {
     const element = dialog.current;
     element?.showModal();
     const previews = copyPreviews.current;
@@ -110,7 +134,10 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
     setFileError("");
     async function openFile() {
       try {
-        const result = await authFetch("/api/print/layout", {
+        const local = localFiles?.[index];
+        const result = local ? new Response(local.file, { headers: {
+          "Content-Type": local.file.type, "X-PaperFlow-Page-Range": encodeURIComponent(local.pageRange),
+        } }) : await authFetch("/api/print/layout", {
           method: "POST", headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ orderId, index, mode: "source" }), signal,
         });
@@ -152,7 +179,7 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
       void task?.destroy().catch(() => {});
       if (imageUrl) URL.revokeObjectURL(imageUrl);
     };
-  }, [index, orderId]);
+  }, [index, localFiles, orderId]);
 
   const active = source?.index === index ? source : undefined;
   const number = active?.pages[position];
@@ -653,10 +680,10 @@ export default function PrintLayoutDialog({ orderId, ticketNumber, files, initia
         </div>
       </div>
       <footer className="flex shrink-0 flex-wrap justify-end gap-2 border-t border-neutral-200 px-3 py-2 md:px-5">
-        <button type="button" onClick={() => onPrint(undefined, colorType)} className="rounded-lg border border-neutral-800 px-4 py-2 text-sm font-bold">Print original</button>
+        <button type="button" onClick={() => onPrint(undefined, colorType)} className="rounded-lg border border-neutral-800 px-4 py-2 text-sm font-bold">{localFiles ? "Use original" : "Print original"}</button>
         <button type="button" onClick={() => onPrint(layout, colorType)} disabled={processingBackground || !hasPagesToPrint || (!removed && (!display || !frame))}
           className="flex items-center gap-2 rounded-lg bg-neutral-900 px-4 py-2 text-sm font-bold text-white disabled:opacity-50">
-          <Printer size={16} /> Print with layout
+          <Printer size={16} /> {localFiles ? "Save layout" : "Print with layout"}
         </button>
       </footer>
       {refinement && (

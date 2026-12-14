@@ -9,6 +9,7 @@ import { doc, onSnapshot } from "firebase/firestore";
 import { onAuthStateChanged } from "firebase/auth";
 import { collections } from "@/lib/collections";
 import { QRCodeCanvas } from "qrcode.react";
+import PrintUpiCheckout from "@/components/PrintUpiCheckout";
 import {
   FileText,
   ArrowLeft,
@@ -41,6 +42,7 @@ interface Order {
   amount: number;
   notes?: string;
   paymentStatus: string;
+  paymentMode?: "online";
   status: "queued" | "printing" | "ready" | "completed";
   createdAt?: any;
 }
@@ -86,6 +88,7 @@ export default function TicketOrderPage({
           amount: data.amount || 0,
           notes: data.notes,
           paymentStatus: data.paymentStatus || "unpaid",
+          paymentMode: data.paymentMode === "online" ? "online" : undefined,
           status: data.status || "queued",
           createdAt: data.createdAt,
         };
@@ -106,6 +109,7 @@ export default function TicketOrderPage({
 
     return () => { unsubscribeAuth(); unsubscribeOrder?.(); };
   }, [orderId]);
+
 
   if (loading) {
     return (
@@ -150,7 +154,8 @@ export default function TicketOrderPage({
     { key: "completed", label: "Collected" },
   ];
 
-  const currentStepIndex = steps.findIndex((s) => s.key === order.status);
+  const currentStepIndex = order.paymentMode === "online" && order.paymentStatus !== "paid_online"
+    ? -1 : steps.findIndex((s) => s.key === order.status);
   const ticketVerifyUrl = typeof window !== "undefined" ? window.location.href : "";
 
   return (
@@ -189,13 +194,17 @@ export default function TicketOrderPage({
             </div>
 
             <div className="text-right bg-white/10 backdrop-blur p-2.5 sm:p-3 rounded-xl border border-white/20">
-              <div className="text-[10px] font-mono uppercase text-white/80">Cash Total</div>
+              <div className="text-[10px] font-mono uppercase text-white/80">{order.paymentMode === "online" ? "Order total" : "Cash total"}</div>
               <div className="text-2xl font-black font-mono">₹{order.amount.toFixed(2)}</div>
               <div className="text-[10px] text-white/90 mt-0.5 font-mono">
-                {order.paymentStatus === "paid_offline" ? "✓ Paid in Cash" : "Pay at counter"}
+                {order.paymentStatus === "paid_online" ? "Paid online" : order.paymentMode === "online" ? "Payment required"
+                  : order.paymentStatus === "paid_offline" ? "✓ Paid in Cash" : "Pay at counter"}
               </div>
             </div>
           </div>
+          {order.paymentMode === "online" && order.paymentStatus !== "paid_online" && (
+            <PrintUpiCheckout key={order.id} orderId={order.id} amount={order.amount} />
+          )}
 
           {/* Status Stepper */}
           <div className="p-4 sm:p-5 bg-amber-50/50 border-b-2 border-dashed border-[#191919]">
@@ -287,10 +296,11 @@ export default function TicketOrderPage({
                 <span className="text-neutral-500 font-mono">Payment</span>
                 <span
                   className={`font-mono font-bold ${
-                    order.paymentStatus === "paid_offline" ? "text-emerald-700" : "text-amber-700"
+                    order.paymentStatus === "paid_offline" || order.paymentStatus === "paid_online" ? "text-emerald-700" : "text-amber-700"
                   }`}
                 >
-                  {order.paymentStatus === "paid_offline" ? "PAID (CASH)" : "UNPAID (PAY AT COUNTER)"}
+                  {order.paymentStatus === "paid_online" ? "PAID ONLINE" : order.paymentMode === "online" ? "AWAITING PAYMENT"
+                    : order.paymentStatus === "paid_offline" ? "PAID (CASH)" : "UNPAID (PAY AT COUNTER)"}
                 </span>
               </div>
 

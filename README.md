@@ -34,6 +34,17 @@ PDF, PNG, and JPEG work directly. For Word, Excel, or PowerPoint, set `PAPERFLOW
 
 QZ references: [signing](https://qz.io/docs/signing), [certificate provisioning](https://qz.io/docs/provisioning), and [browser local access](https://qz.io/docs/lna).
 
+## Paid QR print orders
+
+Customers can review their files in the print layout editor, submit the order, and pay the server-calculated total from the ticket. In live mode, **Pay** opens the selected UPI app on supported phones. When the browser cannot open an app, Razorpay presents the order’s UPI QR on its payment page. Test keys use Razorpay’s sandbox checkout. PaperFlow prepares edited pages before checkout and sends the paid print settings to QZ Tray after Razorpay confirms capture. WhatsApp orders keep their owner-managed workflow.
+
+1. Set the shop ID and Razorpay test credentials from .env.example on a test deployment. The configured Razorpay account receives the payments for that shop. Set a webhook secret and configure the payment.captured event on the public /api/payments/webhook endpoint. Enable automatic capture in Razorpay.
+2. Apply the PaperFlow Firestore rule changes. Payment records in paperflow_print_payments must remain server-only.
+3. On the shop PC, test and save the physical printer, enable **Auto-print paid orders**, and keep the shop open with the dashboard and QZ Tray running. Use a trusted QZ signing certificate for unattended submission.
+4. Confirm that an unpaid order stays queued, then make a Razorpay test payment and verify that exactly one job reaches the Windows print queue with the expected layout. Check the physical pages before marking the order ready. Switch to live credentials only after confirming the merchant account and the physical print test.
+
+[Razorpay mobile UPI Intent](https://razorpay.com/docs/payments/payment-gateway/web-integration/custom/payment-methods/upi-intent-mweb/) · [Razorpay desktop UPI QR](https://razorpay.com/docs/payments/payment-gateway/web-integration/custom/payment-methods/#redirect-flow) · [Razorpay webhook verification](https://razorpay.com/docs/webhooks/validate-test/)
+
 ## WhatsApp Inbox
 
 Each shop owner can connect one WhatsApp Business number. PaperFlow accepts new direct PDF, JPEG, and PNG attachments and routes them to the shop that connected the receiving number. Owners review the file and caption in **WhatsApp Inbox**, confirm the print settings, and create an order. PaperFlow opens the print layout editor for that order. Printing begins when the owner clicks **Print**.

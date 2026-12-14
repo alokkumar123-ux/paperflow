@@ -2,7 +2,7 @@
 
 export const dynamic = "force-dynamic";
 
-import { useState, useEffect, use, useRef } from "react";
+import { useState, useEffect, useEffectEvent, use, useRef } from "react";
 import Link from "next/link";
 import { auth, db } from "@/lib/firebase";
 import { onAuthStateChanged, signOut, type User as FirebaseUser } from "firebase/auth";
@@ -68,7 +68,8 @@ interface Order {
   amount: number;
   notes?: string;
   source?: "whatsapp";
-  paymentStatus: "unpaid" | "paid_offline";
+  paymentStatus: "unpaid" | "paid_offline" | "paid_online";
+  paymentMode?: "online";
   status: "queued" | "printing" | "ready" | "completed";
   createdAt?: any;
   printAttempt?: { id: string; state: string; expiresAt: number };
@@ -94,8 +95,9 @@ export default function DashboardShopPage({
 
   const [currentShop, setCurrentShop] = useState<Shop | null>(null);
   const [orders, setOrders] = useState<Order[]>([]);
-  const [statusFilter, setStatusFilter] = useState<string>("all");
   const [dashboardView, setDashboardView] = useState<"orders" | "whatsapp">("orders");
+  const [whatsappView, setWhatsAppView] = useState<"chats" | "orders">("chats");
+  const [orderFilters, setOrderFilters] = useState({ orders: "all", whatsapp: "all" });
   const [isEditingRates, setIsEditingRates] = useState(false);
   const [loadingShop, setLoadingShop] = useState(true);
   const [updatingOrderId, setUpdatingOrderId] = useState<string | null>(null);
@@ -110,6 +112,7 @@ export default function DashboardShopPage({
   const [printPreview, setPrintPreview] = useState<{ orderId: string; index: number } | null>(null);
   const [selectedPrinterInput, setSelectedPrinterInput] = useState("");
   const [activePrinter, setActivePrinter] = useState("");
+  const [autoPrint, setAutoPrint] = useState(false);
   const [printers, setPrinters] = useState<string[]>([]);
   const [setupBusy, setSetupBusy] = useState(false);
   const [setupMessage, setSetupMessage] = useState("");
@@ -128,6 +131,7 @@ export default function DashboardShopPage({
       const saved = localStorage.getItem(`paperflow-printer:${shopId}`) || "";
       setActivePrinter(saved);
       setSelectedPrinterInput(saved);
+      setAutoPrint(localStorage.getItem(`paperflow-auto-print:${shopId}`) === "on");
     } catch {}
   }, [shopId]);
 
@@ -233,6 +237,7 @@ export default function DashboardShopPage({
           notes: data.notes,
           source: data.source === "whatsapp" ? "whatsapp" : undefined,
           paymentStatus: data.paymentStatus || "unpaid",
+          paymentMode: data.paymentMode === "online" ? "online" : undefined,
           status: data.status || "queued",
           printAttempt: data.printAttempt,
           createdAt: data.createdAt,
@@ -329,13 +334,15 @@ export default function DashboardShopPage({
     }
   }
 
-  const handleStartPrinting = async (order: Order, layout?: PrintLayout, colorType?: PrintOptions["colorType"]) => {
+  const handleStartPrinting = async (order: Order, layout?: PrintLayout, colorType?: PrintOptions["colorType"], automatic = false) => {
     if (printBusy.current) return;
+    if (order.paymentMode === "online" && order.paymentStatus !== "paid_online") return;
     if (!activePrinter) {
       setShowPrinterModal(true);
       return;
     }
     const attempt = order.printAttempt;
+    if (automatic && attempt) return;
     const expired = attempt?.state === "active" && attempt.expiresAt <= Date.now();
     if (attempt?.state === "active" && !expired) {
       setNotice("This order already has a print attempt in progress.");
@@ -357,7 +364,7 @@ export default function DashboardShopPage({
       const qz = await connectPrinter(shopId);
       await inspectPrinter(qz, activePrinter);
       const job = await (await authPost("/api/print/attempt", {
-        orderId: order.id, printer: activePrinter, confirmRetry: retry, layout, colorType,
+        orderId: order.id, printer: activePrinter, confirmRetry: retry, layout, colorType, automatic,
       })).json();
       attemptId = job.id;
       await sendPrintDocuments(qz, activePrinter, job, (count) => { submitted = count; });
@@ -379,17 +386,28 @@ export default function DashboardShopPage({
     }
   };
 
-  const layoutOrder = orders.find((order) => order.id === printPreview?.orderId && order.status === "queued");
-
-  const filteredOrders = orders.filter((o) => {
-    if (statusFilter === "all") return true;
-    return o.status === statusFilter;
+  const printNextPaidOrder = useEffectEvent(() => {
+    if (!autoPrint || !user || currentShop?.id !== shopId || !currentShop.isOpen || currentShop.isBlocked ||
+        !activePrinter || printBusy.current || printPreview || showPrinterModal || setupBusy) return;
+    const next = orders.findLast((order) => order.shopId === shopId && order.paymentMode === "online" &&
+      order.paymentStatus === "paid_online" && order.status === "queued" && !order.printAttempt);
+    if (next) void handleStartPrinting(next, undefined, undefined, true);
   });
 
-  const queuedCount = orders.filter((o) => o.status === "queued").length;
-  const printingCount = orders.filter((o) => o.status === "printing").length;
-  const readyCount = orders.filter((o) => o.status === "ready").length;
-  const completedCount = orders.filter((o) => o.status === "completed").length;
+  useEffect(() => {
+    if (!autoPrint || !activePrinter || currentShop?.id !== shopId || !currentShop.isOpen || currentShop.isBlocked) return;
+    const interval = window.setInterval(printNextPaidOrder, 5_000);
+    return () => window.clearInterval(interval);
+  }, [activePrinter, autoPrint, currentShop?.id, currentShop?.isBlocked, currentShop?.isOpen, shopId]);
+
+  const layoutOrder = orders.find((order) => order.id === printPreview?.orderId && order.status === "queued");
+
+  const whatsappOrders = orders.filter((order) => order.source === "whatsapp");
+  const inWhatsApp = dashboardView === "whatsapp";
+  const viewOrders = inWhatsApp ? whatsappOrders : orders.filter((order) => order.source !== "whatsapp");
+  const statusFilter = orderFilters[dashboardView];
+  const filteredOrders = viewOrders.filter((order) => statusFilter === "all" || order.status === statusFilter);
+  const pendingFiles = whatsappInbox.items.filter((item) => item.status !== "converted").length;
 
   if (accessError) return <main className="p-10 text-center"><p role="alert">{accessError}</p><Link href="/auth" className="underline">Shop sign in</Link></main>;
 
@@ -586,8 +604,19 @@ export default function DashboardShopPage({
           <button type="button" aria-pressed={dashboardView === "whatsapp"} onClick={() => setDashboardView("whatsapp")}
             className={`inline-flex items-center gap-2 rounded-lg border-2 border-[#191919] px-4 py-2 text-sm font-bold ${dashboardView === "whatsapp" ? "bg-[#191919] text-white" : "bg-white hover:bg-neutral-100"}`}>
             <MessageCircle size={16} /> WhatsApp Inbox
-            {whatsappInbox.items.length > 0 && <span className="rounded-full bg-emerald-100 px-2 text-xs text-emerald-900">{whatsappInbox.items.length}{whatsappInbox.hasMore ? "+" : ""}</span>}
+            {pendingFiles > 0 && <span className="rounded-full bg-emerald-100 px-2 text-xs text-emerald-900">{pendingFiles}</span>}
           </button>
+          {dashboardView === "orders" && (
+            <label className="ml-auto inline-flex min-h-10 items-center gap-2 rounded-lg border border-neutral-300 bg-white px-3 text-sm font-bold">
+              <input type="checkbox" checked={autoPrint} disabled={!activePrinter}
+                onChange={(event) => {
+                  const enabled = event.target.checked;
+                  setAutoPrint(enabled);
+                  try { localStorage.setItem(`paperflow-auto-print:${shopId}`, enabled ? "on" : "off"); } catch {}
+                }} />
+              Auto-print paid orders
+            </label>
+          )}
         </nav>
         {/* Rate Editor Panel (Collapsible) */}
         {isEditingRates && (
@@ -643,26 +672,39 @@ export default function DashboardShopPage({
           </div>
         )}
 
-        {dashboardView === "whatsapp" && currentShop ? (
-          <WhatsAppInbox key={shopId} shopId={shopId} inbox={whatsappInbox} rates={currentShop} onCreated={({ orderId, ticketNumber }) => {
-            setStatusFilter("queued");
-            setDashboardView("orders");
-            setPrintPreview({ orderId, index: 0 });
-            setNotice(`${ticketNumber} created from WhatsApp.`);
-          }} />
-        ) : <>
+        {inWhatsApp && currentShop && (
+          <>
+            <nav aria-label="WhatsApp workspace" className="flex flex-wrap gap-2">
+              <button type="button" aria-pressed={whatsappView === "chats"} onClick={() => setWhatsAppView("chats")}
+                className="rounded-lg border border-neutral-300 bg-white px-3 py-2 text-sm font-bold hover:bg-emerald-50 aria-pressed:border-emerald-800 aria-pressed:bg-emerald-100">
+                Conversations
+              </button>
+              <button type="button" aria-pressed={whatsappView === "orders"} onClick={() => setWhatsAppView("orders")}
+                className="rounded-lg border border-neutral-300 bg-white px-3 py-2 text-sm font-bold hover:bg-emerald-50 aria-pressed:border-emerald-800 aria-pressed:bg-emerald-100">
+                WhatsApp orders <span className="ml-1 text-xs text-neutral-600">{whatsappOrders.length}</span>
+              </button>
+            </nav>
+            <div hidden={whatsappView !== "chats"}>
+              <WhatsAppInbox key={shopId} shopId={shopId} inbox={whatsappInbox} rates={currentShop} onCreated={({ orderId, ticketNumber }) => {
+                setPrintPreview({ orderId, index: 0 });
+                setNotice(`${ticketNumber} created in WhatsApp orders.`);
+              }} />
+            </div>
+          </>
+        )}
+        {(!inWhatsApp || whatsappView === "orders") && <>
         {/* Counter Summary / Filter Tabs */}
         <div className="flex flex-wrap items-center gap-2 border-b-2 border-[#191919] pb-3">
           {[
-            { key: "all", label: "All Orders", count: orders.length },
-            { key: "queued", label: "Queued", count: queuedCount, color: "text-amber-700 bg-amber-50" },
-            { key: "printing", label: "Sent to printer", count: printingCount, color: "text-blue-700 bg-blue-50" },
-            { key: "ready", label: "Ready", count: readyCount, color: "text-emerald-700 bg-emerald-50" },
-            { key: "completed", label: "Completed", count: completedCount, color: "text-neutral-500 bg-neutral-100" },
+            { key: "all", label: "All orders", count: viewOrders.length },
+            { key: "queued", label: "Queued", color: "text-amber-700 bg-amber-50" },
+            { key: "printing", label: "Sent to printer", color: "text-blue-700 bg-blue-50" },
+            { key: "ready", label: "Ready", color: "text-emerald-700 bg-emerald-50" },
+            { key: "completed", label: "Completed", color: "text-neutral-500 bg-neutral-100" },
           ].map((tab) => (
             <button
               key={tab.key}
-              onClick={() => setStatusFilter(tab.key)}
+              onClick={() => setOrderFilters((current) => ({ ...current, [dashboardView]: tab.key }))}
               className={`px-3.5 py-1.5 rounded-lg text-xs font-bold border-2 transition flex items-center gap-2 ${
                 statusFilter === tab.key
                   ? "bg-[#191919] text-white border-[#191919] shadow-[2px_2px_0px_#e75325]"
@@ -675,7 +717,7 @@ export default function DashboardShopPage({
                   tab.color || "bg-white text-black"
                 }`}
               >
-                {tab.count}
+                {tab.count ?? viewOrders.filter((order) => order.status === tab.key).length}
               </span>
             </button>
           ))}
@@ -685,9 +727,9 @@ export default function DashboardShopPage({
         {filteredOrders.length === 0 ? (
           <div className="bg-white border-2 border-[#191919] rounded-xl p-12 text-center shadow-[4px_4px_0px_#191919] space-y-2">
             <Printer className="w-10 h-10 text-neutral-300 mx-auto" />
-            <h3 className="font-black text-sm text-neutral-800">No print jobs in this view</h3>
+            <h3 className="font-black text-sm text-neutral-800">{inWhatsApp ? "No WhatsApp orders in this view" : "No print jobs in this view"}</h3>
             <p className="text-xs text-neutral-500 font-mono">
-              Jobs will appear live instantly when customers scan your counter QR code.
+              {inWhatsApp ? "Create an order from a file in Conversations." : "Jobs appear here when customers submit through your counter QR code."}
             </p>
           </div>
         ) : (
@@ -749,7 +791,7 @@ export default function DashboardShopPage({
                                     Download
                                   </a>
                                 ) : null}
-                                {order.status === "queued" && fileItem.path && (
+                                {order.status === "queued" && order.paymentMode !== "online" && fileItem.path && (
                                 <button
                                   type="button"
                                   onClick={() => setPrintPreview({ orderId: order.id, index: fIdx })}
@@ -814,7 +856,7 @@ export default function DashboardShopPage({
                   <div className="flex items-center justify-between">
                     <div>
                       <div className="text-[10px] text-neutral-500 uppercase font-mono font-bold">
-                        Cash Total
+                        {order.paymentMode === "online" ? "Order total" : "Cash total"}
                       </div>
                       <div className="text-xl font-black text-[#191919] font-mono">
                         ₹{order.amount.toFixed(2)}
@@ -823,7 +865,11 @@ export default function DashboardShopPage({
 
                     {/* Offline Cash Status Badge / Action */}
                     <div>
-                      {order.paymentStatus === "paid_offline" ? (
+                      {order.paymentMode === "online" ? (
+                        <span className="rounded border border-neutral-300 bg-neutral-50 px-2 py-1 text-xs font-bold">
+                          {order.paymentStatus === "paid_online" ? "Paid online" : "Awaiting payment"}
+                        </span>
+                      ) : order.paymentStatus === "paid_offline" ? (
                         <span className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-800 bg-emerald-50 border border-emerald-300 px-2 py-1 rounded">
                           <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" /> Cash Received
                         </span>
@@ -863,16 +909,16 @@ export default function DashboardShopPage({
                     )}
 
                     <div className="flex-1 flex justify-end">
-                      {order.status === "queued" && (
+                      {order.status === "queued" && (order.paymentMode !== "online" || order.paymentStatus === "paid_online") && (
                         <div className="flex w-full gap-2">
-                        <button
+                        {order.paymentMode !== "online" && <button
                           type="button"
                           onClick={() => setPrintPreview({ orderId: order.id, index: 0 })}
                           disabled={checkingPrinterForOrderId !== null || setupBusy || updatingOrderId === order.id}
                           className="rounded-lg border-2 border-[#191919] bg-white px-3 py-2 text-xs font-bold hover:bg-neutral-100 disabled:opacity-50"
                         >
                           Layout
-                        </button>
+                        </button>}
                         <button
                           type="button"
                           onClick={() => handleStartPrinting(order)}
