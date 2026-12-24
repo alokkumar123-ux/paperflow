@@ -201,7 +201,8 @@ export default function PrintLayoutDialog({ orderId, localFiles, savedLayout, ti
         const canvas = document.createElement("canvas");
         canvas.width = Math.ceil(viewport.width);
         canvas.height = Math.ceil(viewport.height);
-        render = page.render({ canvas, viewport, background: "rgba(0,0,0,0)" });
+        // Render PDFs on white paper before applying the preview color filter.
+        render = page.render({ canvas, viewport, background: "#ffffff" });
         await render.promise;
         if (!cancelled) setPreview({ url: canvas.toDataURL(), width, height, source: current, number: pageNumber });
       } catch {
