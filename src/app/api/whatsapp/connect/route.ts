@@ -4,7 +4,10 @@ import { whatsappConfig, whatsappWebhookConfig } from "@/lib/whatsapp-inbox";
 
 export const maxDuration = 60;
 
+import { whatsappEnabled } from "@/lib/whatsapp-feature";
+
 export async function POST(request: Request) {
+  if (!whatsappEnabled) return new Response(null, { status: 404 });
   try {
     const user = await requireUser(request);
     const body = await request.json();

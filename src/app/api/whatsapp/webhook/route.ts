@@ -4,6 +4,8 @@ import { importWhatsAppAttachment, whatsappConfig, whatsappWebhookConfig } from 
 import { connectedWhatsAppNumber, whatsAppDestination } from "@/lib/whatsapp-connections";
 import { equalSecret, signedByMeta, whatsappAttachments } from "@/lib/whatsapp-meta";
 
+import { whatsappEnabled } from "@/lib/whatsapp-feature";
+
 export const maxDuration = 60;
 
 export function GET(request: Request) {
@@ -22,6 +24,7 @@ export async function POST(request: Request) {
   const bytes = Buffer.from(await request.arrayBuffer());
   if (bytes.length > 4 * 1024 * 1024) return new Response(null, { status: 413 });
   if (!signedByMeta(bytes, signature, config.appSecret)) return new Response(null, { status: 403 });
+  if (!whatsappEnabled) return new Response(null, { status: 200 });
 
   let payload: unknown;
   try { payload = JSON.parse(bytes.toString("utf8")); }

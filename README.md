@@ -45,7 +45,11 @@ Customers can review their files in the print layout editor, submit the order, a
 
 [Razorpay mobile UPI Intent](https://razorpay.com/docs/payments/payment-gateway/web-integration/custom/payment-methods/upi-intent-mweb/) · [Razorpay desktop UPI QR](https://razorpay.com/docs/payments/payment-gateway/web-integration/custom/payment-methods/#redirect-flow) · [Razorpay webhook verification](https://razorpay.com/docs/webhooks/validate-test/)
 
+The owner’s **Payments** tab shows print order payment totals and history, and lets the owner confirm cash. Use **Open Razorpay** to manage the merchant account and bank settlements. PaperFlow does not keep a separate balance.
+
 ## WhatsApp Inbox
+
+WhatsApp is paused by default. To re-enable the inbox and intake, set `NEXT_PUBLIC_PAPERFLOW_WHATSAPP_ENABLED=true` and rebuild. WhatsApp deliveries received during the pause are skipped.
 
 Each shop owner can connect one WhatsApp Business number. PaperFlow accepts new direct PDF, JPEG, and PNG attachments and routes them to the shop that connected the receiving number. Owners review the file and caption in **WhatsApp Inbox**, confirm the print settings, and create an order. PaperFlow opens the print layout editor for that order. Printing begins when the owner clicks **Print**.
 

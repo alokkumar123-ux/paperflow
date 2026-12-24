@@ -14,6 +14,7 @@ const storageBucket = `${projectId}.appspot.com`;
 const keys = generateKeyPairSync("rsa", { modulusLength: 2048 });
 const pem = keys.privateKey.export({ format: "pem", type: "pkcs8" }).toString();
 Object.assign(process.env, {
+  NEXT_PUBLIC_PAPERFLOW_WHATSAPP_ENABLED: "true",
   FIRESTORE_EMULATOR_HOST: "127.0.0.1:8080",
   FIREBASE_AUTH_EMULATOR_HOST: "127.0.0.1:9099",
   FIREBASE_STORAGE_EMULATOR_HOST: "127.0.0.1:9199",

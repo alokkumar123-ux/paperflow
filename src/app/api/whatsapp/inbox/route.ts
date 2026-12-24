@@ -9,7 +9,10 @@ import { writePrintOrder } from "@/lib/create-print-order";
 import { shopObject } from "@/lib/order-files";
 import { layoutSourceResponse } from "@/lib/laid-out-document";
 
+import { whatsappEnabled } from "@/lib/whatsapp-feature";
+
 export async function GET(request: Request) {
+  if (!whatsappEnabled) return new Response(null, { status: 404 });
   try {
     const user = await requireUser(request);
     const shopId = documentId(new URL(request.url).searchParams.get("shopId"));
@@ -25,6 +28,7 @@ export async function GET(request: Request) {
 }
 
 export async function POST(request: Request) {
+  if (!whatsappEnabled) return new Response(null, { status: 404 });
   try {
     const user = await requireUser(request);
     const body = await request.json();
