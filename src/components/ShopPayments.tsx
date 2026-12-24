@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { ExternalLink, Landmark } from "lucide-react";
 import { formatCurrency } from "@/lib/utils";
 
@@ -23,36 +23,16 @@ const paymentLabels: Record<PaymentOrder["paymentStatus"], string> = {
   unpaid: "Unpaid",
 };
 
-export default function ShopPayments({ shopId, orders, loading, loadError, confirmingOrderId, onConfirmCash }: {
-  shopId: string;
+export default function ShopPayments({ onlineCheckout, orders, loading, loadError, confirmingOrderId, onConfirmCash }: {
+  onlineCheckout: boolean | "error" | null;
   orders: PaymentOrder[];
   loading: boolean;
   loadError: boolean;
   confirmingOrderId: string | null;
   onConfirmCash: (orderId: string) => Promise<void>;
 }) {
-  const [onlineCheckout, setOnlineCheckout] = useState<boolean | "error" | null>(null);
   const [filter, setFilter] = useState<"all" | PaymentOrder["paymentStatus"]>("all");
   const [visibleCount, setVisibleCount] = useState(25);
-
-  useEffect(() => {
-    const controller = new AbortController();
-    async function loadCheckoutStatus() {
-      try {
-        const response = await fetch(`/api/shops/${encodeURIComponent(shopId)}`, {
-          signal: controller.signal,
-          cache: "no-store",
-        });
-        if (!response.ok) throw new Error("Unable to load checkout status");
-        const shop = await response.json();
-        if (!controller.signal.aborted) setOnlineCheckout(shop.onlineCheckout === true);
-      } catch {
-        if (!controller.signal.aborted) setOnlineCheckout("error");
-      }
-    }
-    void loadCheckoutStatus();
-    return () => controller.abort();
-  }, [shopId]);
 
   const totals = { paid_online: 0, paid_offline: 0, unpaid: 0 };
   for (const order of orders) {

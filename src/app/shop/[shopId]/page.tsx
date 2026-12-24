@@ -23,6 +23,7 @@ import {
   Plus,
   Files,
   FileCode,
+  ChevronRight,
   Eye,
   Lock,
 } from "lucide-react";
@@ -185,8 +186,7 @@ export default function ShopCustomerPage({
     copies
   );
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const submitOrder = async (layout: PrintLayout, color: "bw" | "color") => {
     if (!shop || submitting.current || isDetectingFiles) return;
     if (shop.isBlocked) {
       alert("This print shop is currently suspended by the administrator.");
@@ -206,7 +206,7 @@ export default function ShopCustomerPage({
     try {
       if (totalBytes > 50 * 1024 * 1024) throw new Error("Keep each order under 50 MB.");
       const user = await customer();
-      const key = JSON.stringify([shop.id, user.uid, colorMode, sides, copies, notes, printLayout,
+      const key = JSON.stringify([shop.id, user.uid, color, sides, copies, notes, layout,
         fileList.map(({ id, pageRange }) => [id, pageRange])]);
       if (pendingUpload.current?.key !== key) {
         pendingUpload.current = { key, id: crypto.randomUUID(), files: [] };
@@ -231,10 +231,10 @@ export default function ShopCustomerPage({
         uploadedResults.push({ name: item.name, path, pageRange: item.pageRange });
       }
 
-      setUploadStatus(printLayout ? "Preparing your edited pages…" : "Creating your print ticket…");
+      setUploadStatus("Preparing your print layout…");
       const response = await authPost("/api/orders/create", {
-        shopId: shop.id, submissionId, files: uploadedResults, color: colorMode, sides, copies, notes,
-        layout: printLayout, online: shop.onlineCheckout,
+        shopId: shop.id, submissionId, files: uploadedResults, color, sides, copies, notes,
+        layout, online: shop.onlineCheckout,
       });
       const { orderId: finalOrderId } = await response.json();
       setUploadProgress(100);
@@ -247,6 +247,13 @@ export default function ShopCustomerPage({
       setIsSubmitting(false);
     }
   };
+
+  function handleSubmit(event: React.FormEvent) {
+    event.preventDefault();
+    if (isSubmitting || isDetectingFiles || totalPages === 0) return;
+    if (printLayout) void submitOrder(printLayout, colorMode);
+    else setEditingLayout(true);
+  }
 
   if (loadingShop) {
     return (
@@ -755,10 +762,10 @@ export default function ShopCustomerPage({
 
               {/* Submit Button */}
               <div className="space-y-2 pt-3">
-                {fileList.length > 0 && <button type="button" disabled={isSubmitting || isDetectingFiles}
+                {printLayout && <button type="button" disabled={isSubmitting || isDetectingFiles}
                   onClick={() => setEditingLayout(true)}
                   className="flex w-full items-center justify-center gap-2 rounded-xl border-2 border-neutral-800 bg-white px-4 py-2.5 text-sm font-bold hover:bg-neutral-50 disabled:opacity-50">
-                  <Eye size={16} /> {printLayout ? "Edit saved layout" : "Preview and edit layout"}
+                  <Eye size={16} /> Review layouts again
                 </button>}
                 <button
                   type="submit"
@@ -779,8 +786,8 @@ export default function ShopCustomerPage({
                     </>
                   ) : (
                     <>
-                      <CheckCircle className="w-4 h-4" />
-                      {shop.onlineCheckout ? "Continue to payment" : "Submit"}
+                      {printLayout ? <CheckCircle size={16} /> : <ChevronRight size={16} />}
+                      {printLayout ? shop.onlineCheckout ? "Continue to payment" : "Place cash order" : "Next"}
                     </>
                   )}
                 </button>
@@ -797,14 +804,17 @@ export default function ShopCustomerPage({
 
       {editingLayout && fileList.length > 0 && (
         <PrintLayoutDialog ticketNumber={shop.name} files={fileList.map((item) => item.name)}
-          localFiles={fileList} savedLayout={printLayout} initialIndex={0}
+          localFiles={fileList} savedLayout={printLayout} initialIndex={0} reviewFiles checkoutAfterReview={shop.onlineCheckout}
           jobSummary={`${copies} ${copies === 1 ? "copy" : "copies"} · ${sides === "duplex" ? "Double-sided" : "Single-sided"}`}
           orderColor={colorMode === "color" ? "color" : "grayscale"}
           onClose={() => setEditingLayout(false)}
           onPrint={(layout, color) => {
+            if (!layout) return;
+            const selectedColor = color === "color" ? "color" : "bw";
             setPrintLayout(layout);
-            setColorMode(color === "color" ? "color" : "bw");
+            setColorMode(selectedColor);
             setEditingLayout(false);
+            if (shop.onlineCheckout) void submitOrder(layout, selectedColor);
           }} />
       )}
 

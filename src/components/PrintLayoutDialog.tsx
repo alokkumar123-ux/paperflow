@@ -19,6 +19,8 @@ interface Props {
   orderId?: string;
   localFiles?: { file: File; pageRange: string }[];
   savedLayout?: PrintLayout;
+  reviewFiles?: boolean;
+  checkoutAfterReview?: boolean;
   ticketNumber: string;
   files: string[];
   initialIndex: number;
@@ -61,7 +63,7 @@ function layoutArtwork(source: Preview, crop: PageRect, frame: PageRect, rotatio
   );
 }
 
-export default function PrintLayoutDialog({ orderId, localFiles, savedLayout, ticketNumber, files, initialIndex, jobSummary, orderColor, onClose, onPrint }: Props) {
+export default function PrintLayoutDialog({ orderId, localFiles, savedLayout, reviewFiles, checkoutAfterReview, ticketNumber, files, initialIndex, jobSummary, orderColor, onClose, onPrint }: Props) {
   const [layout, setLayout] = useState(savedLayout ?? initialPrintLayout);
   const [colorType, setColorType] = useState(orderColor);
   const [index, setIndex] = useState(initialIndex);
@@ -181,6 +183,7 @@ export default function PrintLayoutDialog({ orderId, localFiles, savedLayout, ti
     };
   }, [index, localFiles, orderId]);
 
+  const lastReviewFile = index === files.length - 1;
   const active = source?.index === index ? source : undefined;
   const number = active?.pages[position];
 
@@ -466,6 +469,7 @@ export default function PrintLayoutDialog({ orderId, localFiles, savedLayout, ti
     setFileError("");
     setPageError("");
     setIndex(next);
+    if (reviewFiles) setMode("arrange");
     switchPage(0);
   }
 
@@ -493,6 +497,9 @@ export default function PrintLayoutDialog({ orderId, localFiles, savedLayout, ti
         <div>
           <h2 id="print-layout-title" className="text-lg font-black">Print layout</h2>
           <p className="mt-1 text-sm text-neutral-600">{ticketNumber} · {jobSummary}</p>
+          {reviewFiles && (
+            <p role="status" className="mt-1 break-all text-sm font-bold">File {index + 1} of {files.length} · {files[index]}</p>
+          )}
         </div>
         <button type="button" aria-label="Close print layout" onClick={onClose} className="rounded p-2 hover:bg-neutral-100"><X size={18} /></button>
       </header>
@@ -575,7 +582,7 @@ export default function PrintLayoutDialog({ orderId, localFiles, savedLayout, ti
           </div>
         </div>
         <div className="min-w-0 space-y-4 text-sm md:overflow-y-auto md:pr-2">
-          {files.length > 1 && <label className="block font-bold">File
+          {!reviewFiles && files.length > 1 && <label className="block font-bold">File
             <select value={index} onChange={(event) => switchFile(Number(event.target.value))} className={selectClass}>
               {files.map((name, i) => <option key={i} value={i}>{name}</option>)}
             </select>
@@ -681,10 +688,19 @@ export default function PrintLayoutDialog({ orderId, localFiles, savedLayout, ti
         </div>
       </div>
       <footer className="flex shrink-0 flex-wrap justify-end gap-2 border-t border-neutral-200 px-3 py-2 md:px-5">
-        <button type="button" onClick={() => onPrint(undefined, colorType)} className="rounded-lg border border-neutral-800 px-4 py-2 text-sm font-bold">{localFiles ? "Use original" : "Print original"}</button>
-        <button type="button" onClick={() => onPrint(layout, colorType)} disabled={processingBackground || !hasPagesToPrint || (!removed && (!display || !frame))}
+        {reviewFiles ? index > 0 && (
+          <button type="button" disabled={processingBackground} onClick={() => switchFile(index - 1)} className={buttonClass}>Previous file</button>
+        ) : (
+          <button type="button" onClick={() => onPrint(undefined, colorType)} className="rounded-lg border border-neutral-800 px-4 py-2 text-sm font-bold">{localFiles ? "Use original" : "Print original"}</button>
+        )}
+        <button type="button" onClick={() => {
+          if (reviewFiles && !lastReviewFile) switchFile(index + 1);
+          else onPrint(layout, colorType);
+        }} disabled={processingBackground || (!removed && (!display || !frame)) ||
+          (reviewFiles ? !!error || !active || (!hasPagesToPrint && lastReviewFile) : !hasPagesToPrint)}
           className="flex items-center gap-2 rounded-lg bg-neutral-900 px-4 py-2 text-sm font-bold text-white disabled:opacity-50">
-          <Printer size={16} /> {localFiles ? "Save layout" : "Print with layout"}
+          {!reviewFiles && !localFiles && <Printer size={16} />}
+          {reviewFiles && !lastReviewFile ? "Save & next file" : checkoutAfterReview ? "Save & continue to payment" : localFiles ? "Save layout" : "Print with layout"}
         </button>
       </footer>
       {refinement && (

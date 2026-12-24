@@ -98,6 +98,7 @@ export default function DashboardShopPage({
 
   const [currentShop, setCurrentShop] = useState<Shop | null>(null);
   const [orders, setOrders] = useState<Order[]>([]);
+  const [onlineCheckout, setOnlineCheckout] = useState<boolean | "error" | null>(null);
   const [loadingOrders, setLoadingOrders] = useState(true);
   const [ordersLoadError, setOrdersLoadError] = useState(false);
   const [dashboardView, setDashboardView] = useState<"orders" | "payments" | "whatsapp">("orders");
@@ -215,6 +216,26 @@ export default function DashboardShopPage({
       setLoadingShop(false);
     });
   }, [shopId, user]);
+
+  useEffect(() => {
+    setOnlineCheckout(null);
+    const controller = new AbortController();
+    async function loadCheckoutStatus() {
+      try {
+        const response = await fetch(`/api/shops/${encodeURIComponent(shopId)}`, {
+          signal: controller.signal,
+          cache: "no-store",
+        });
+        if (!response.ok) throw new Error("Unable to load checkout status");
+        const shop = await response.json();
+        if (!controller.signal.aborted) setOnlineCheckout(shop.onlineCheckout === true);
+      } catch {
+        if (!controller.signal.aborted) setOnlineCheckout("error");
+      }
+    }
+    void loadCheckoutStatus();
+    return () => controller.abort();
+  }, [shopId]);
 
   // 2. Real-time Firestore Queue Listener
   useEffect(() => {
@@ -644,6 +665,12 @@ export default function DashboardShopPage({
             {!activePrinter ? "Set up a printer to enable automatic printing." : autoPrint
               ? "Paid online orders print automatically on this PC while the dashboard and QZ Tray are running. Cash orders print manually."
               : "Manual mode. Use Print on an order when you’re ready."}
+            {onlineCheckout === false && (
+              <span className="mt-1 block font-semibold text-amber-900">
+                Online checkout is disabled for this shop. New customers can pay at the counter. Check this deployment’s Razorpay setup to accept online payments.
+              </span>
+            )}
+            {onlineCheckout === "error" && <span className="mt-1 block">Could not check online checkout status.</span>}
           </p>
         )}
         {/* Rate Editor Panel (Collapsible) */}
@@ -721,7 +748,7 @@ export default function DashboardShopPage({
           </>
         )}
         {dashboardView === "payments" && currentShop?.id === shopId && !currentShop.isBlocked && (
-          <ShopPayments key={shopId} shopId={shopId} orders={printOrders} loading={loadingOrders}
+          <ShopPayments key={shopId} onlineCheckout={onlineCheckout} orders={printOrders} loading={loadingOrders}
             loadError={ordersLoadError} confirmingOrderId={updatingOrderId} onConfirmCash={handleConfirmCash} />
         )}
         {(dashboardView === "orders" || (inWhatsApp && whatsappView === "orders")) && <>
