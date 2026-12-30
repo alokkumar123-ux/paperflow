@@ -12,7 +12,8 @@ const duration = 5 * 60_000;
 
 export async function POST(request: Request) {
   try {
-    const { orderId, printer, confirmRetry, colorType, automatic, layout: input } = await request.json();
+    const { orderId, printer, confirmRetry, colorType, automatic, remoteRequestId, transport, layout: input } = await request.json();
+    if (transport !== undefined && transport !== "ipp") throw new RequestError(400, "Invalid print transport.");
     const layout = input == null ? null : parsePrintLayout(input);
     if (input != null && !layout) throw new RequestError(400, "Check the paper size and page layout.");
     if (colorType !== undefined && colorType !== "grayscale" && colorType !== "color") {
@@ -73,6 +74,8 @@ export async function POST(request: Request) {
     await adminDb.runTransaction(async (tx) => {
       const current = (await tx.get(ref)).data();
       if (current?.status !== "queued") throw new RequestError(409, "This order is no longer queued.");
+      if (remoteRequestId !== undefined && (transport || current.remotePrint?.id !== remoteRequestId)) throw new RequestError(409, "Remote request has changed.");
+      if (current.remotePrint && !remoteRequestId) throw new RequestError(409, "This order is waiting for the shop computer.");
       if ((current.paymentMode === "online" || automatic === true) && current.paymentStatus !== "paid_online") {
         throw new RequestError(409, "Payment must be captured before printing.");
       }
@@ -92,9 +95,9 @@ export async function POST(request: Request) {
       tx.create(attemptRef, {
         orderId, uid: user.uid, shopId: order.shopId, printer, options, data,
         ...(layout ? { layout, layoutToken, fileIndices } : {}),
-        signed: 0, state: "active", expiresAt: new Date(expiresAt), createdAt: FieldValue.serverTimestamp(),
+        ...(transport === "ipp" ? { transport, fileIndices } : {}), signed: 0, state: "active", expiresAt: new Date(expiresAt), createdAt: FieldValue.serverTimestamp(),
       });
-      tx.update(ref, { printAttempt: { id, state: "active", expiresAt }, updatedAt: FieldValue.serverTimestamp() });
+      tx.update(ref, { ...(remoteRequestId ? { remotePrint: FieldValue.delete() } : {}), printAttempt: { id, state: "active", expiresAt }, updatedAt: FieldValue.serverTimestamp() });
     });
     return Response.json({ id, options, data }, { headers: { "Cache-Control": "no-store" } });
   } catch (error) { return apiError(error); }

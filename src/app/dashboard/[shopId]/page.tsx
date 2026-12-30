@@ -76,6 +76,7 @@ interface Order {
   status: "queued" | "printing" | "ready" | "completed";
   createdAt?: any;
   printAttempt?: { id: string; state: string; expiresAt: number };
+  remotePrint?: { id: string; requestedAt: number; confirmRetry: boolean; layout?: PrintLayout };
 }
 
 interface Shop {
@@ -83,6 +84,7 @@ interface Shop {
   name: string;
   isOpen: boolean;
   isBlocked?: boolean;
+  remoteAutoPrint?: boolean;
   rateBw: number;
   rateColor: number;
   duplexDiscount: number;
@@ -202,6 +204,7 @@ export default function DashboardShopPage({
         id: snap.id, name: data.name || "Print Shop",
         isOpen: data.isOpen ?? data.is_open ?? true,
         isBlocked: !!(data.isBlocked || data.is_blocked),
+        remoteAutoPrint: typeof data.remoteAutoPrint === "boolean" ? data.remoteAutoPrint : undefined,
         rateBw: data.rateBw ?? data.rate_bw ?? 2,
         rateColor: data.rateColor ?? data.rate_color ?? 10,
         duplexDiscount: data.duplexDiscount ?? data.duplex_discount ?? 0.15,
@@ -268,6 +271,7 @@ export default function DashboardShopPage({
           paymentMode: data.paymentMode === "online" ? "online" : undefined,
           status: data.status || "queued",
           printAttempt: data.printAttempt,
+          remotePrint: data.remotePrint,
           createdAt: data.createdAt,
         });
       });
@@ -284,7 +288,7 @@ export default function DashboardShopPage({
     });
 
     return () => unsub();
-  }, [currentShop?.id, currentShop?.isBlocked, shopId, user]);
+  }, [currentShop?.id, currentShop?.isBlocked, shopId, user, autoPrint]);
 
   const handleToggleOpen = async () => {
     if (!currentShop) return;
@@ -369,7 +373,7 @@ export default function DashboardShopPage({
     }
   }
 
-  const handleStartPrinting = async (order: Order, layout?: PrintLayout, colorType?: PrintOptions["colorType"], automatic = false) => {
+  const handleStartPrinting = async (order: Order, layout?: PrintLayout, colorType?: PrintOptions["colorType"], automatic = false, remoteRequestId?: string) => {
     if (printBusy.current) return;
     if (order.paymentMode === "online" && order.paymentStatus !== "paid_online") return;
     if (!activePrinter) {
@@ -384,7 +388,7 @@ export default function DashboardShopPage({
       return;
     }
     const retry = expired || attempt?.state === "unknown";
-    if (retry && !window.confirm("Check the Windows printer queue and printed pages first. Reprint this entire order?")) return;
+    if (retry && !remoteRequestId && !window.confirm("Check the Windows printer queue and printed pages first. Reprint this entire order?")) return;
     printBusy.current = true;
     setCheckingPrinterForOrderId(order.id);
     setNotice("");
@@ -399,7 +403,7 @@ export default function DashboardShopPage({
       const qz = await connectPrinter(shopId);
       await inspectPrinter(qz, activePrinter);
       const job = await (await authPost("/api/print/attempt", {
-        orderId: order.id, printer: activePrinter, confirmRetry: retry, layout, colorType, automatic,
+        orderId: order.id, printer: activePrinter, confirmRetry: retry, layout, colorType, automatic, remoteRequestId,
       })).json();
       attemptId = job.id;
       await sendPrintDocuments(qz, activePrinter, job, (count) => { submitted = count; });
@@ -422,19 +426,33 @@ export default function DashboardShopPage({
   };
 
   const printNextPaidOrder = useEffectEvent(() => {
-    if (!autoPrint || !user || currentShop?.id !== shopId || !currentShop.isOpen || currentShop.isBlocked ||
+    if (!user || currentShop?.id !== shopId || !currentShop.isOpen || currentShop.isBlocked ||
         !activePrinter || printBusy.current || printPreview || showPrinterModal || setupBusy) return;
+    const remote = orders.filter((order) => order.shopId === shopId && order.status === "queued" && order.remotePrint).sort((a, b) => a.remotePrint!.requestedAt - b.remotePrint!.requestedAt)[0];
+    if (remote?.remotePrint) {
+      void handleStartPrinting(remote, remote.remotePrint.layout, undefined, false, remote.remotePrint.id);
+      return;
+    }
+    if (!(currentShop.remoteAutoPrint ?? autoPrint)) return;
     const next = orders.findLast((order) => order.shopId === shopId &&
       (whatsappEnabled || order.source !== "whatsapp") && order.paymentMode === "online" &&
-      order.paymentStatus === "paid_online" && order.status === "queued" && !order.printAttempt);
+      order.paymentStatus === "paid_online" && order.status === "queued" && !order.printAttempt && !order.remotePrint);
     if (next) void handleStartPrinting(next, undefined, undefined, true);
   });
 
   useEffect(() => {
-    if (!autoPrint || !activePrinter || currentShop?.id !== shopId || !currentShop.isOpen || currentShop.isBlocked) return;
+    if (!activePrinter || currentShop?.id !== shopId || !currentShop.isOpen || currentShop.isBlocked) return;
     const interval = window.setInterval(printNextPaidOrder, 5_000);
     return () => window.clearInterval(interval);
   }, [activePrinter, autoPrint, currentShop?.id, currentShop?.isBlocked, currentShop?.isOpen, shopId]);
+
+  useEffect(() => {
+    if (!activePrinter || currentShop?.id !== shopId || currentShop.isBlocked || !user) return;
+    const heartbeat = () => { if (printBusy.current) return; void connectPrinter(shopId).then((qz) => inspectPrinter(qz, activePrinter)).then(() => authPost("/api/print/remote", { shopId, action: "heartbeat", printer: activePrinter, automatic: autoPrint })).catch(() => {}); };
+    heartbeat();
+    const timer = window.setInterval(heartbeat, 30_000);
+    return () => window.clearInterval(timer);
+  }, [activePrinter, currentShop?.id, currentShop?.isBlocked, shopId, user, autoPrint]);
 
   const layoutOrder = orders.find((order) => order.id === printPreview?.orderId && order.status === "queued");
 
@@ -650,9 +668,11 @@ export default function DashboardShopPage({
           </button>}
           {dashboardView === "orders" && (
             <label className="ml-auto inline-flex min-h-10 items-center gap-2 rounded-lg border border-neutral-300 bg-white px-3 text-sm font-bold">
-              <input type="checkbox" checked={autoPrint} disabled={!activePrinter} aria-describedby="shop-print-mode-help"
-                onChange={(event) => {
+              <input type="checkbox" checked={currentShop?.remoteAutoPrint ?? autoPrint} disabled={!activePrinter} aria-describedby="shop-print-mode-help"
+                onChange={async (event) => {
                   const enabled = event.target.checked;
+                  try { await authPost("/api/print/remote", { shopId, action: "automatic", enabled }); }
+                  catch (error) { setNotice(error instanceof Error ? error.message : "Could not update printing mode."); return; }
                   setAutoPrint(enabled);
                   try { localStorage.setItem(`paperflow-auto-print:${shopId}`, enabled ? "on" : "off"); } catch {}
                 }} />
@@ -662,7 +682,7 @@ export default function DashboardShopPage({
         </nav>
         {dashboardView === "orders" && (
           <p id="shop-print-mode-help" className="text-sm text-neutral-600">
-            {!activePrinter ? "Set up a printer to enable automatic printing." : autoPrint
+            {!activePrinter ? "Set up a printer to enable automatic printing." : (currentShop?.remoteAutoPrint ?? autoPrint)
               ? "Paid online orders print automatically on this PC while the dashboard and QZ Tray are running. Cash orders print manually."
               : "Manual mode. Use Print on an order when you’re ready."}
             {onlineCheckout === false && (

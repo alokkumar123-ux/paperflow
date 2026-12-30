@@ -15,7 +15,7 @@ export async function POST(request: Request) {
     if (mode === "source") return await layoutSourceResponse(file, order.shopId);
     const layout = parsePrintLayout(input);
     if (!layout) throw new RequestError(400, "Check the paper size and page layout.");
-    return layoutPdfResponse(await makeLaidOutDocument(files, order.shopId, layout, true, index));
+    return layoutPdfResponse(await makeLaidOutDocument(files, order.shopId, layout, mode !== "full", index));
   } catch (error) { return apiError(error); }
 }
 

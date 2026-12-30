@@ -19,13 +19,18 @@ export function routeEnabled() {
   return process.env.PAPERFLOW_RAZORPAY_ROUTE_ENABLED === "true" && razorpayConfig()?.keyId.startsWith("rzp_live_") === true;
 }
 
+export function manualPayoutsEnabled() {
+  return process.env.PAPERFLOW_MANUAL_PAYOUTS_APPROVED === "true" &&
+    !routeEnabled() && razorpayConfig()?.keyId.startsWith("rzp_live_") === true;
+}
+
 export async function onlineCheckoutEnabled(shopId: string) {
   const config = razorpayConfig();
   if (!config) return false;
   if (config.shopId === shopId) return true;
-  if (!routeEnabled()) return false;
+  if (!routeEnabled() && !manualPayoutsEnabled()) return false;
   const linked = (await adminDb.collection(collections.payoutAccounts).doc(shopId).get()).data();
-  return linked?.keyId === config.keyId;
+  return routeEnabled() ? linked?.keyId === config.keyId && !!linked.accountId : linked?.manualBank?.keyId === config.keyId;
 }
 
 export function amountInPaise(amount: number) {

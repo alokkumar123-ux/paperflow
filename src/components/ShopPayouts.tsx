@@ -6,12 +6,14 @@ import { formatCurrency } from "@/lib/utils";
 
 export type PayoutItem = {
   id: string; shopId: string; shopName: string; accountId: string; amount: number; feeReserve: number;
-  status: "requested" | "rejected" | "processing" | "transferred" | "settled" | "review";
+  method?: "manual" | "route"; reference?: string; bank?: { holder: string; number: string; ifsc: string };
+  status: "requested" | "approved" | "rejected" | "processing" | "transferred" | "settled" | "review";
   createdAt: number; reason?: string; transferId?: string; providerStatus?: string; settlementStatus?: string;
 };
 
 export const payoutStatusLabels: Record<PayoutItem["status"], string> = {
   requested: "Awaiting approval",
+  approved: "Approved · awaiting transfer",
   rejected: "Rejected",
   processing: "Processing",
   transferred: "Awaiting bank settlement",
@@ -19,7 +21,7 @@ export const payoutStatusLabels: Record<PayoutItem["status"], string> = {
   review: "Needs administrator review",
 };
 
-type Overview = { enabled: boolean; linked: boolean; accountId: string | null; available: number | null; requests: PayoutItem[] };
+type Overview = { method?: "manual" | "route"; approved?: boolean; enabled: boolean; linked: boolean; accountId: string | null; available: number | null; requests: PayoutItem[] };
 
 export default function ShopPayouts({ shopId }: { shopId: string }) {
   const [data, setData] = useState<Overview>();
@@ -46,7 +48,7 @@ export default function ShopPayouts({ shopId }: { shopId: string }) {
 
   const paise = /^\d+(\.\d{1,2})?$/.test(amount) ? Math.round(Number(amount) * 100) : 0;
   const canRequest = !!data?.enabled && paise >= 100 && paise <= (data.available ?? 0) && !sending && !loading;
-  const pending = data?.requests.filter((item) => ["requested", "processing", "transferred", "review"].includes(item.status)).reduce((total, item) => total + item.amount, 0);
+  const pending = data?.requests.filter((item) => ["requested", "approved", "processing", "transferred", "review"].includes(item.status)).reduce((total, item) => total + item.amount, 0);
   const withdrawn = data?.requests.filter((item) => item.status === "settled").reduce((total, item) => total + item.amount, 0);
 
   async function submit(event: React.FormEvent) {
@@ -105,11 +107,11 @@ export default function ShopPayouts({ shopId }: { shopId: string }) {
         </form>
       ) : data && (
         <p className="rounded-lg bg-amber-50 p-3 text-sm text-amber-900">
-          {data.linked ? "Payouts are awaiting Razorpay Route activation or account verification." : "Ask your PaperFlow administrator to connect your verified Razorpay linked account."}
+          {data.method === "manual" ? (data.approved ? "Ask your PaperFlow administrator to verify your bank details." : "Manual payouts are awaiting written Razorpay approval.") : (data.linked ? "Payouts are awaiting Razorpay Route activation or account verification." : "Ask your PaperFlow administrator to connect your verified Razorpay linked account.")}
         </p>
       )}
-      {data?.accountId && <p className="text-xs text-neutral-600">Linked account ending {data.accountId.slice(-6)}</p>}
-      <p className="text-xs text-neutral-600">Available earnings account for confirmed live payments, gateway fees, refunds and payout fee estimates. Bank settlement follows Razorpay’s schedule.</p>
+      {data?.accountId && <p className="text-xs text-neutral-600">{data.method === "manual" ? "Bank account ending" : "Linked account ending"} {data.accountId.slice(-6)}</p>}
+      <p className="text-xs text-neutral-600">Available earnings reflect confirmed live payments, gateway fees, refunds and payout reserves. {data?.method === "manual" ? "Approved payouts are transferred by the administrator after bank settlement." : "Bank settlement follows Razorpay’s schedule."}</p>
       {notice && <p role="status" className="text-sm text-emerald-800">{notice}</p>}
       {error && <p role="alert" className="text-sm text-red-800">{error}</p>}
       <div className="border-t border-neutral-200 pt-3">
@@ -122,7 +124,7 @@ export default function ShopPayouts({ shopId }: { shopId: string }) {
                 <tr key={item.id} className="border-t border-neutral-200">
                   <td className="p-2">{new Date(item.createdAt).toLocaleDateString("en-IN")}</td>
                   <td className="p-2 font-mono font-bold">{formatCurrency(item.amount / 100)}</td>
-                  <td className="p-2"><span className="font-semibold">{payoutStatusLabels[item.status]}</span>{item.reason && <p className="text-xs text-neutral-600">{item.reason}</p>}</td>
+                  <td className="p-2"><span className="font-semibold">{payoutStatusLabels[item.status]}</span>{item.reference && <p className="text-xs text-neutral-600">UTR: {item.reference}</p>}{item.reason && <p className="text-xs text-neutral-600">{item.reason}</p>}</td>
                 </tr>
               ))}</tbody>
             </table>

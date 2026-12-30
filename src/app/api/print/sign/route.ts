@@ -46,7 +46,7 @@ export async function POST(request: Request) {
       const attemptRef = adminDb.collection(collections.printAttempts).doc(documentId(attemptId));
       result = await adminDb.runTransaction(async (tx) => {
         const attempt = (await tx.get(attemptRef)).data();
-        if (!attempt || attempt.uid !== user.uid || attempt.shopId !== shopId || attempt.printer !== printer ||
+        if (!attempt || attempt.transport === "ipp" || attempt.uid !== user.uid || attempt.shopId !== shopId || attempt.printer !== printer ||
             attempt.state !== "active" || attempt.expiresAt.toMillis() <= Date.now() ||
             attempt.signed >= attempt.data.length || !permitted(attempt.options, attempt.data[attempt.signed])) throw invalid();
         const order = (await tx.get(adminDb.collection(collections.orders).doc(attempt.orderId))).data();
