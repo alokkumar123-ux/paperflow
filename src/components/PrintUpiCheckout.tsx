@@ -7,7 +7,7 @@ const payButton = "rounded-xl bg-[#191919] px-5 py-3 text-sm font-bold text-whit
 const otherButton = "rounded-lg border border-neutral-300 px-3 py-2 text-sm font-semibold hover:bg-neutral-50 disabled:opacity-60";
 type Preparation = Awaited<ReturnType<typeof preparePrintUpi>>;
 
-export default function PrintUpiCheckout({ orderId, amount }: { orderId: string; amount: number }) {
+export default function PrintUpiCheckout({ orderId, onPaid }: { orderId: string; onPaid?: () => void }) {
   const [prepared, setPrepared] = useState<Preparation>();
   const [app, setApp] = useState<string>();
   const [step, setStep] = useState<"ready" | "paying" | "confirming">("ready");
@@ -35,6 +35,31 @@ export default function PrintUpiCheckout({ orderId, amount }: { orderId: string;
     });
     return () => { mounted.current = false; };
   }, [orderId, retry]);
+
+  useEffect(() => {
+    if (!onPaid) return;
+    if (prepared?.paid) {
+      onPaid();
+      return;
+    }
+    if (step === "ready") return;
+    let active = true;
+    let running = false;
+    const refresh = async () => {
+      if (running) return;
+      running = true;
+      try {
+        if (await checkPrintPayment(orderId) && active) onPaid();
+      } catch {
+        // The explicit payment status button reports errors and allows a retry.
+      } finally {
+        running = false;
+      }
+    };
+    void refresh();
+    const interval = window.setInterval(refresh, 4_000);
+    return () => { active = false; window.clearInterval(interval); };
+  }, [onPaid, orderId, prepared, step]);
 
   function pay(selectedApp?: string) {
     if (!prepared || prepared.paid || inProgress.current) return;
@@ -64,7 +89,7 @@ export default function PrintUpiCheckout({ orderId, amount }: { orderId: string;
     setError("");
     try {
       const paid = await checkPrintPayment(orderId);
-      if (paid) setStep("confirming");
+      if (paid) { setStep("confirming"); onPaid?.(); }
       setStatus(paid ? "Payment confirmed. Updating your ticket…" : "Razorpay hasn’t confirmed payment yet.");
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Couldn’t check the payment. Try again.");
@@ -94,7 +119,7 @@ export default function PrintUpiCheckout({ orderId, amount }: { orderId: string;
           }}>Retry checkout</button>
         ) : (
           <button type="button" onClick={() => pay(app)} disabled={!prepared || prepared.paid || step !== "ready"} className={payButton}>
-            {!prepared ? "Preparing payment…" : step === "paying" ? "Payment in progress…" : step === "confirming" ? "Confirming payment…" : `Pay ₹${amount.toFixed(2)}`}
+            {!prepared ? "Preparing payment…" : prepared.paid ? "Payment confirmed" : step === "paying" ? "Payment in progress…" : step === "confirming" ? "Confirming payment…" : `Pay ₹${prepared.amount.toFixed(2)}`}
           </button>
         )}
         {step === "ready" && apps.length > 0 && <button type="button" className={otherButton} onClick={() => pay()}>Show UPI QR</button>}
@@ -105,7 +130,7 @@ export default function PrintUpiCheckout({ orderId, amount }: { orderId: string;
       </div>
       <p role="status" className="text-sm text-neutral-700">{status || (step === "ready"
         ? testMode ? "Razorpay test checkout" : apps.length ? "Approve the payment in your UPI app." : "Scan the payment QR with a UPI app."
-        : "This ticket updates when Razorpay confirms your payment.")}</p>
+        : "Waiting for Razorpay to confirm your payment.")}</p>
       {error && <p role="alert" className="text-sm text-red-800">{error}</p>}
     </div>
   );

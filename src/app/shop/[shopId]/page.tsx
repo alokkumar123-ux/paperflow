@@ -5,6 +5,7 @@ export const dynamic = "force-dynamic";
 import { useState, useEffect, use, useRef } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
+import { browserUuid } from "@/lib/browser-uuid";
 import { auth, storage } from "@/lib/firebase";
 import { signInAnonymously } from "firebase/auth";
 import { ref, uploadBytesResumable } from "firebase/storage";
@@ -135,7 +136,7 @@ export default function ShopCustomerPage({
       for (const source of Array.from(filesToAdd)) {
         const { file, pages } = await prepareFile(source);
         newItems.push({
-          id: crypto.randomUUID(), file, name: file.name, size: file.size,
+          id: browserUuid(), file, name: file.name, size: file.size,
           totalPages: pages, pageCount: pages, pageRange: pages > 1 ? `1-${pages}` : "1", type: file.type,
         });
       }
@@ -209,7 +210,7 @@ export default function ShopCustomerPage({
       const key = JSON.stringify([shop.id, user.uid, color, sides, copies, notes, layout,
         fileList.map(({ id, pageRange }) => [id, pageRange])]);
       if (pendingUpload.current?.key !== key) {
-        pendingUpload.current = { key, id: crypto.randomUUID(), files: [] };
+        pendingUpload.current = { key, id: browserUuid(), files: [] };
       }
       const { id: submissionId, files: uploadedResults } = pendingUpload.current;
       let completedBytes = fileList.slice(0, uploadedResults.length).reduce((sum, item) => sum + item.size, 0);
@@ -217,7 +218,7 @@ export default function ShopCustomerPage({
       for (let index = uploadedResults.length; index < fileList.length; index++) {
         const item = fileList[index];
         const name = item.name.replace(/[^a-zA-Z0-9._-]/g, "_").slice(-120);
-        const path = `${uploadRoot}/${shop.id}/${user.uid}/${submissionId}/${index}_${crypto.randomUUID()}_${name}`;
+        const path = `${uploadRoot}/${shop.id}/${user.uid}/${submissionId}/${index}_${browserUuid()}_${name}`;
         setUploadStatus(`Uploading ${index + 1} of ${fileList.length} · ${item.name}`);
         const task = uploadBytesResumable(ref(storage, path), item.file);
         await new Promise<void>((resolve, reject) => {
@@ -236,10 +237,10 @@ export default function ShopCustomerPage({
         shopId: shop.id, submissionId, files: uploadedResults, color, sides, copies, notes,
         layout, online: shop.onlineCheckout,
       });
-      const { orderId: finalOrderId } = await response.json();
+      const { orderId: finalOrderId, pendingPayment } = await response.json();
       setUploadProgress(100);
-      setUploadStatus("Ticket generated! Redirecting...");
-      router.push(`/ticket/${finalOrderId}`);
+      setUploadStatus(pendingPayment ? "Opening payment…" : "Opening your print ticket…");
+      router.push(`/${pendingPayment ? "checkout" : "ticket"}/${finalOrderId}`);
     } catch (err: any) {
       console.error("Order submission error:", err);
       alert(err.message || "Failed to submit print job. Please try again.");

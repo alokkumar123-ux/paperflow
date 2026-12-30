@@ -36,7 +36,7 @@ QZ references: [signing](https://qz.io/docs/signing), [certificate provisioning]
 
 ## Paid QR print orders
 
-Customers can review their files in the print layout editor, submit the order, and pay the server-calculated total from the ticket. In live mode, **Pay** opens the selected UPI app on supported phones. When the browser cannot open an app, Razorpay presents the order’s UPI QR on its payment page. Test keys use Razorpay’s sandbox checkout. PaperFlow prepares edited pages before checkout and sends the paid print settings to QZ Tray after Razorpay confirms capture. WhatsApp orders keep their owner-managed workflow.
+Customers can review their files in the print layout editor, and pay the server-calculated total on the checkout page. PaperFlow assigns a ticket number and queues the job only after Razorpay confirms payment. In live mode, **Pay** opens the selected UPI app on supported phones. When the browser cannot open an app, Razorpay presents the order’s UPI QR on its payment page. Test keys use Razorpay’s sandbox checkout. PaperFlow prepares edited pages before checkout and sends the paid print settings to QZ Tray after Razorpay confirms capture. WhatsApp orders keep their owner-managed workflow.
 
 1. Set the shop ID and Razorpay test credentials from .env.example on a test deployment. The configured Razorpay account receives the payments for that shop. Set a webhook secret and configure the payment.captured event on the public /api/payments/webhook endpoint. Enable automatic capture in Razorpay.
 2. Apply the PaperFlow Firestore rule changes. Payment records in paperflow_print_payments must remain server-only.
@@ -45,7 +45,17 @@ Customers can review their files in the print layout editor, submit the order, a
 
 [Razorpay mobile UPI Intent](https://razorpay.com/docs/payments/payment-gateway/web-integration/custom/payment-methods/upi-intent-mweb/) · [Razorpay desktop UPI QR](https://razorpay.com/docs/payments/payment-gateway/web-integration/custom/payment-methods/#redirect-flow) · [Razorpay webhook verification](https://razorpay.com/docs/webhooks/validate-test/)
 
-The owner’s **Payments** tab shows print order payment totals and history, and lets the owner confirm cash. Use **Open Razorpay** to manage the merchant account and bank settlements. PaperFlow does not keep a separate balance.
+The owner’s **Payments** tab shows print order payment totals and history, cash confirmation, and payout requests. The admin portal has a **Payouts** workspace for linking accounts and approving or rejecting requests.
+
+### Razorpay Route payouts
+
+1. Activate Route and request **Direct Transfers** access for the live Razorpay merchant account. This provider feature is on demand. Confirm the actual contracted transfer fee and ensure the merchant account has enough available funds for direct transfers.
+2. Onboard each shop as a Route linked account in Razorpay, complete the required bank and business verification, and obtain its linked account ID (acc_...) and activated product ID (acc_prd_...). In PaperFlow's admin Payouts tab, select the shop and use **Verify & link**. A unique linked account is bound to each shop.
+3. Set PAPERFLOW_RAZORPAY_ROUTE_ENABLED=true and PAPERFLOW_RAZORPAY_ROUTE_FEE_BPS to the contracted rate in basis points before GST (25 = 0.25%). Redeploy. The original configured pilot shop keeps its existing checkout; additional verified linked shops can accept payments through the same merchant.
+4. On owner request, PaperFlow reconciles captured live payments against current gateway fees and refunds, reserves the requested amount plus an estimated Route fee including GST, and prevents competing withdrawals against that balance. Admin rejection releases the reservation. Approval starts an idempotent direct transfer to the linked account. The owner can refresh payout history to see the current provider transfer and settlement status.
+5. The eligible earnings balance is based on PaperFlow's payment records, and is separate from the merchant's actual available funds. Direct transfers require sufficient Razorpay balance. Keep payments to linked shops within this workflow. Reconcile any off-platform transfers separately before approving further payouts. Unknown outcomes and provider reversals retain their reservation pending investigation, and should be checked with Razorpay before attempting any manual payment.
+
+[Route APIs](https://razorpay.com/docs/api/payments/route) · [Direct Transfers](https://razorpay.com/docs/api/payments/route/direct-transfers)
 
 ## WhatsApp Inbox
 

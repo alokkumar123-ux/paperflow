@@ -748,7 +748,7 @@ export default function DashboardShopPage({
           </>
         )}
         {dashboardView === "payments" && currentShop?.id === shopId && !currentShop.isBlocked && (
-          <ShopPayments key={shopId} onlineCheckout={onlineCheckout} orders={printOrders} loading={loadingOrders}
+          <ShopPayments key={shopId} shopId={shopId} orders={printOrders} loading={loadingOrders}
             loadError={ordersLoadError} confirmingOrderId={updatingOrderId} onConfirmCash={handleConfirmCash} />
         )}
         {(dashboardView === "orders" || (inWhatsApp && whatsappView === "orders")) && <>

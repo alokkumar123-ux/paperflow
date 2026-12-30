@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { ExternalLink, Landmark } from "lucide-react";
+import ShopPayouts from "@/components/ShopPayouts";
 import { formatCurrency } from "@/lib/utils";
 
 type PaymentOrder = {
@@ -23,8 +23,8 @@ const paymentLabels: Record<PaymentOrder["paymentStatus"], string> = {
   unpaid: "Unpaid",
 };
 
-export default function ShopPayments({ onlineCheckout, orders, loading, loadError, confirmingOrderId, onConfirmCash }: {
-  onlineCheckout: boolean | "error" | null;
+export default function ShopPayments({ shopId, orders, loading, loadError, confirmingOrderId, onConfirmCash }: {
+  shopId: string;
   orders: PaymentOrder[];
   loading: boolean;
   loadError: boolean;
@@ -59,31 +59,7 @@ export default function ShopPayments({ onlineCheckout, orders, loading, loadErro
         ))}
       </div>
 
-      <section aria-labelledby="shop-settlements-title" className="flex flex-wrap items-center justify-between gap-4 rounded-xl border-2 border-neutral-900 bg-white p-4">
-        <div className="flex gap-3">
-          <Landmark size={22} className="mt-0.5 shrink-0 text-[#a62e10]" />
-          <div>
-            <h3 id="shop-settlements-title" className="font-black">Wallet &amp; payouts</h3>
-            <p className="mt-1 text-sm text-neutral-600">
-              View your available balance, bank account, and settlement history in Razorpay.
-              {" "}PaperFlow tracks order totals. Test payments, fees, and refunds can affect how those totals compare with bank deposits.
-            </p>
-            {onlineCheckout !== true && (
-              <p role="status" className="mt-2 text-sm font-semibold text-neutral-700">
-                {onlineCheckout === null ? "Checking online checkout…" : onlineCheckout === "error"
-                  ? "Could not check this shop’s online checkout status."
-                  : "Online checkout is disabled for this shop."}
-              </p>
-            )}
-          </div>
-        </div>
-        {onlineCheckout === true && (
-          <a href="https://dashboard.razorpay.com/" target="_blank" rel="noopener noreferrer"
-            className="inline-flex items-center gap-2 rounded-lg border-2 border-neutral-900 bg-white px-3 py-2 text-sm font-bold hover:bg-neutral-100">
-            Open Razorpay <ExternalLink size={15} aria-hidden="true" />
-          </a>
-        )}
-      </section>
+      <ShopPayouts shopId={shopId} />
 
       <section aria-labelledby="shop-payment-history" className="overflow-hidden rounded-xl border-2 border-neutral-900 bg-white">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-neutral-200 p-4">

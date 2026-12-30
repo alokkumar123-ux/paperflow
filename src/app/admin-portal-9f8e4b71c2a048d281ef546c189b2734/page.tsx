@@ -15,6 +15,7 @@ import {
   doc,
   query,
 } from "firebase/firestore";
+import AdminPayouts from "@/components/AdminPayouts";
 import ShopQrCode from "@/components/ShopQrCode";
 import {
   ShieldCheck,
@@ -58,6 +59,7 @@ interface Order {
 }
 
 export default function SuperAdminSecretPage() {
+  const [workspace, setWorkspace] = useState<"shops" | "payouts">("shops");
   const [shops, setShops] = useState<Shop[]>([]);
   const [orders, setOrders] = useState<Order[]>([]);
   const [searchTerm, setSearchTerm] = useState("");
@@ -256,6 +258,15 @@ export default function SuperAdminSecretPage() {
 
       {/* Main Content */}
       <main className="flex-1 max-w-7xl w-full mx-auto px-6 py-8 space-y-8">
+        <nav aria-label="Admin workspace" className="flex flex-wrap gap-2">
+          {(["shops", "payouts"] as const).map((tab) => (
+            <button key={tab} type="button" aria-pressed={workspace === tab} onClick={() => setWorkspace(tab)}
+              className={`rounded-lg border-2 border-neutral-900 px-4 py-2 text-sm font-bold ${workspace === tab ? "bg-neutral-900 text-white" : "bg-white"}`}>
+              {tab === "shops" ? "Managed shops" : "Payouts"}
+            </button>
+          ))}
+        </nav>
+        {workspace === "payouts" ? <AdminPayouts shops={shops} /> : <>
         {/* KPI Stats Row */}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           <div className="bg-white border-2 border-[#191919] rounded-xl p-5 shadow-[4px_4px_0px_#191919]">
@@ -470,6 +481,7 @@ export default function SuperAdminSecretPage() {
             </table>
           </div>
         </div>
+        </>}
       </main>
 
       {/* Add Shop Modal */}

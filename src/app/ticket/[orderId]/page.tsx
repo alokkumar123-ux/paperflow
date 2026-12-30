@@ -203,7 +203,7 @@ export default function TicketOrderPage({
             </div>
           </div>
           {order.paymentMode === "online" && order.paymentStatus !== "paid_online" && (
-            <PrintUpiCheckout key={order.id} orderId={order.id} amount={order.amount} />
+            <PrintUpiCheckout key={order.id} orderId={order.id} />
           )}
 
           {/* Status Stepper */}

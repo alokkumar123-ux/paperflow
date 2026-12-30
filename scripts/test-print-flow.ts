@@ -565,20 +565,29 @@ const paymentWebhook = await import("../src/app/api/payments/webhook/route");
 const paidSubmission = crypto.randomUUID();
 const sourcePath = uploadRoot + "/" + shopId + "/" + buyer.uid + "/" + paidSubmission + "/online.pdf";
 await uploadBytes(ref(buyerClient.storage, sourcePath), content, { contentType: "application/pdf" });
-const onlineOrder = await result(await create.POST(request(buyerToken, {
+const counterRef = adminDb.collection(collections.counters).doc(`shop_${shopId}`);
+const beforePayment = (await counterRef.get()).get("current");
+const onlineInput = {
   ...input, submissionId: paidSubmission, copies: 1, online: true, files: [{ name: "online.pdf", path: sourcePath }],
   layout: { paper: "A5", orientation: "landscape", scale: "fit", edits: { 0: { 2: { removed: true } } } },
-})));
+};
+const onlineOrder = await result(await create.POST(request(buyerToken, onlineInput)));
 assert.equal(onlineOrder.paymentMode, "online");
 assert.equal(onlineOrder.amount, 4);
+assert.equal(onlineOrder.pendingPayment, true);
+assert.equal(onlineOrder.ticketNumber, undefined);
+assert.deepEqual(await result(await create.POST(request(buyerToken, onlineInput))), onlineOrder);
 const onlineDoc = doc(ownerClient.db, collections.orders, onlineOrder.orderId);
-const storedOnlineOrder = await getDoc(onlineDoc);
-const printReadyPath = storedOnlineOrder.get("files")[0].path;
+const onlineRef = adminDb.collection(collections.orders).doc(onlineOrder.orderId);
+const draftRef = adminDb.collection(collections.printPayments).doc(onlineOrder.orderId);
+assert.equal((await onlineRef.get()).exists, false);
+assert.equal((await counterRef.get()).get("current"), beforePayment);
+const printReadyPath = (await draftRef.get()).get("draft.files")[0].path;
 const [editedPdf] = await adminStorage.bucket().file(printReadyPath).download();
 assert.equal((await PDFDocument.load(editedPdf)).getPageCount(), 2);
 await assert.rejects(updateDoc(onlineDoc, { paymentStatus: "paid_offline" }));
 const paidPrintRequest = { orderId: onlineOrder.orderId, printer, automatic: true };
-await result(await print.POST(request(ownerToken, paidPrintRequest)), 409);
+await result(await print.POST(request(ownerToken, paidPrintRequest)), 404);
 await result(await checkoutRoute.POST(request(strangerToken, { orderId: onlineOrder.orderId })), 404);
 
 function capturedPayment(amount: number, signed = true) {
@@ -619,16 +628,27 @@ try {
   } })), 400);
   assert.equal((await paymentWebhook.POST(capturedPayment(400, false))).status, 401);
   assert.equal((await paymentWebhook.POST(capturedPayment(401))).status, 409);
-  assert.equal((await getDoc(onlineDoc)).get("paymentStatus"), "unpaid");
-  await result(await print.POST(request(ownerToken, paidPrintRequest)), 409);
+  assert.equal((await onlineRef.get()).exists, false);
+  assert.equal((await counterRef.get()).get("current"), beforePayment);
+  await result(await print.POST(request(ownerToken, paidPrintRequest)), 404);
   providerPaymentStatus = "captured";
-  assert.equal((await result(await checkoutRoute.POST(request(buyerToken, checkPayment)))).paid, true);
+  const [verified, webhook] = await Promise.all([
+    checkoutRoute.POST(request(buyerToken, checkPayment)),
+    paymentWebhook.POST(capturedPayment(400)),
+  ]);
+  assert.equal((await result(verified)).paid, true);
+  assert.equal(webhook.status, 204);
 } finally {
   globalThis.fetch = originalFetch;
 }
 assert.equal((await paymentWebhook.POST(capturedPayment(400))).status, 204);
 assert.equal((await paymentWebhook.POST(capturedPayment(400))).status, 204);
-assert.equal((await getDoc(onlineDoc)).get("paymentStatus"), "paid_online");
+const paidOrder = await getDoc(onlineDoc);
+assert.equal(paidOrder.get("paymentStatus"), "paid_online");
+assert.equal(paidOrder.get("ticketNumber"), `TX-${beforePayment + 1}`);
+assert.equal((await counterRef.get()).get("current"), beforePayment + 1);
+assert.equal((await draftRef.get()).get("draft"), undefined);
+assert.equal((await result(await create.POST(request(buyerToken, onlineInput)))).ticketNumber, paidOrder.get("ticketNumber"));
 await result(await print.POST(request(ownerToken, { ...paidPrintRequest, colorType: "color" })), 409);
 const paidAttempts = await Promise.all([1, 2].map(() => print.POST(request(ownerToken, paidPrintRequest))));
 assert.deepEqual(paidAttempts.map((attempt) => attempt.status).sort(), [200, 409]);
@@ -647,4 +667,96 @@ await result(await cleanup.POST(request(ownerToken, { orderId: onlineOrder.order
 for (const path of [sourcePath, printReadyPath]) assert.equal((await adminStorage.bucket().file(path).exists())[0], false);
 
 console.log("PaperFlow emulator smoke test passed, including payment verification, paid layout pricing and duplicate print prevention.");
+
+
+Object.assign(process.env, {
+  PAPERFLOW_RAZORPAY_ROUTE_ENABLED: "true",
+  PAPERFLOW_RAZORPAY_ROUTE_FEE_BPS: "25",
+  PAPERFLOW_RAZORPAY_KEY_ID: "rzp_live_mock",
+  PAPERFLOW_RAZORPAY_KEY_SECRET: "route-test-secret",
+});
+const ownerPayout = await import("../src/app/api/payouts/route");
+const adminPayout = await import("../src/app/api/admin/payouts/route");
+const routeAccount = "acc_TestRoute";
+const routeProduct = "acc_prd_TestRoute";
+const liveOrder = adminDb.collection(collections.orders).doc("payout_test_live");
+await liveOrder.set({ shopId, customerUid: buyer.uid, paymentMode: "online", paymentStatus: "paid_online", amount: 100, status: "completed" });
+await adminDb.collection(collections.printPayments).doc(liveOrder.id).set({
+  paymentId: "pay_LivePayout", providerOrderId: "order_LivePayout", amount: 10_000, shopId, providerMode: "live",
+});
+await adminDb.collection(collections.admins).doc(owner.uid).set({ role: "super_admin" });
+const transferByKey = new Map<string, object>();
+let transferCalls = 0;
+let dropTransferResponse = true;
+let settled = false;
+let refund = 0;
+globalThis.fetch = async (input, init) => {
+  const url = new URL(input instanceof Request ? input.url : input);
+  if (url.hostname !== "api.razorpay.com") return originalFetch(input, init);
+  assert.equal(new Headers(init?.headers).get("authorization"), "Basic " + Buffer.from("rzp_live_mock:route-test-secret").toString("base64"));
+  if (url.pathname === "/v2/accounts/" + routeAccount) return Response.json({ id: routeAccount, type: "route", legal_business_name: "Test shop" });
+  if (url.pathname === "/v2/accounts/" + routeAccount + "/products/" + routeProduct) return Response.json({ id: routeProduct, product_name: "route", activation_status: "activated", merchant_id: routeAccount });
+  if (url.pathname === "/v1/payments/pay_LivePayout") return Response.json({
+    id: "pay_LivePayout", order_id: "order_LivePayout", amount: 10000, currency: "INR", status: "captured", fee: 236, amount_refunded: refund,
+  });
+  if (url.pathname === "/v1/transfers/trf_TestRoute") return Response.json({ ...transferByKey.values().next().value, settlement_status: settled ? "settled" : "pending" });
+  assert.equal(url.pathname, "/v1/transfers");
+  const key = new Headers(init?.headers).get("X-Transfer-Idempotency")!;
+  assert.match(key, /^[0-9a-f-]{36}$/);
+  const body = JSON.parse(String(init?.body));
+  assert.equal(body.account, routeAccount);
+  assert.equal(body.amount, 9000);
+  if (!transferByKey.has(key)) {
+    transferCalls++;
+    transferByKey.set(key, { id: "trf_TestRoute", status: "processed", settlement_status: "pending", recipient: routeAccount, currency: "INR", amount: body.amount });
+  }
+  if (dropTransferResponse) {
+    dropTransferResponse = false;
+    throw new Error("Simulated lost transfer response");
+  }
+  return Response.json(transferByKey.get(key));
+};
+try {
+  await result(await adminPayout.POST(request(strangerToken, { action: "list" })), 403);
+  await result(await ownerPayout.POST(request(strangerToken, { action: "overview", shopId })), 403);
+  await result(await adminPayout.POST(request(ownerToken, { action: "link", shopId, accountId: routeAccount, productId: routeProduct })));
+  const secondaryShop = stranger.uid;
+  await adminDb.collection(collections.shops).doc(secondaryShop).set({ ownerUid: stranger.uid, name: "Other shop", isOpen: true, rateBw: 2, rateColor: 10 });
+  await result(await adminPayout.POST(request(ownerToken, { action: "link", shopId: secondaryShop, accountId: routeAccount, productId: routeProduct })), 409);
+  const { onlineCheckoutEnabled } = await import("../src/lib/print-payments");
+  assert.equal(await onlineCheckoutEnabled(secondaryShop), false);
+  await adminDb.collection(collections.payoutAccounts).doc(secondaryShop).set({ accountId: "acc_OtherShop", productId: "acc_prd_OtherShop", keyId: "rzp_live_mock", reservedPaise: 0 });
+  assert.equal(await onlineCheckoutEnabled(secondaryShop), true);
+  const overview = () => ownerPayout.POST(request(ownerToken, { action: "overview", shopId })).then((response) => result(response));
+  assert.equal((await overview()).available, 9735);
+  const payoutIds = [crypto.randomUUID(), crypto.randomUUID()];
+  const requestWithdrawal = (id: string, amount: number) => ownerPayout.POST(request(ownerToken, { action: "request", shopId, requestId: id, amount }));
+  const competing = await Promise.all(payoutIds.map(id => requestWithdrawal(id, 6000)));
+  assert.deepEqual(competing.map(response => response.status).sort(), [200, 409]);
+  const first = await result(competing.find(response => response.ok)!);
+  const repeat = await result(await requestWithdrawal(first.id, 6000));
+  assert.equal(repeat.id, first.id);
+  await result(await adminPayout.POST(request(ownerToken, { action: "reject", id: first.id, reason: "Test rejection" })));
+  assert.equal((await overview()).available, 9735);
+  const second = await result(await requestWithdrawal(crypto.randomUUID(), 9000));
+  refund = 1000;
+  await result(await adminPayout.POST(request(ownerToken, { action: "approve", id: second.id })), 409);
+  assert.equal(transferCalls, 0);
+  refund = 0;
+  await result(await adminPayout.POST(request(ownerToken, { action: "approve", id: second.id })), 500);
+  assert.equal((await adminDb.collection(collections.payoutRequests).doc(second.id).get()).get("status"), "processing");
+  const approval = await result(await adminPayout.POST(request(ownerToken, { action: "approve", id: second.id })));
+  assert.equal(approval.status, "transferred");
+  await result(await adminPayout.POST(request(ownerToken, { action: "approve", id: second.id })));
+  assert.equal(transferCalls, 1);
+  await result(await adminPayout.POST(request(ownerToken, { action: "reject", id: second.id, reason: "Too late" })), 409);
+  settled = true;
+  const updated = await result(await adminPayout.POST(request(ownerToken, { action: "refresh", id: second.id })));
+  assert.equal(updated.status, "settled");
+  assert.equal((await overview()).available, 734);
+} finally {
+  globalThis.fetch = originalFetch;
+}
+console.log("Route payout authorization, balance reservations, refund recheck, approval, and settlement tests passed.");
+
 process.exit(0);

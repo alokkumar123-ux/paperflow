@@ -1,5 +1,6 @@
 "use client";
 
+import { auth } from "@/lib/firebase";
 import { authPost } from "@/lib/auth-fetch";
 
 const endpoint = "/api/payments/checkout";
@@ -21,7 +22,7 @@ const upiAppLabels: Record<string, string> = {
 
 type PaymentResult = "processing" | "dismissed" | "failed";
 type CheckoutSession = { paid: true } | {
-  paid?: false; keyId: string; providerOrderId: string; amount: number; ticket: string;
+  paid?: false; keyId: string; providerOrderId: string; amount: number; ticket?: string;
 };
 
 type CheckoutOptions = {
@@ -48,6 +49,7 @@ type CheckoutConstructor = new (options: CheckoutOptions) => Checkout;
 type PreparedPayment = {
   paid: false;
   testMode: boolean;
+  amount: number;
   apps: { id: string; label: string }[];
   start: (app: string | undefined, finished: (result: PaymentResult) => void) => () => void;
 };
@@ -87,6 +89,7 @@ export async function checkPrintPayment(orderId: string) {
 }
 
 export async function preparePrintUpi(orderId: string): Promise<{ paid: true } | PreparedPayment> {
+  await auth.authStateReady();
   const session = await (await authPost(endpoint, { orderId })).json() as CheckoutSession;
   if (session.paid) return { paid: true };
   const { keyId, providerOrderId, amount, ticket } = session;
@@ -100,7 +103,7 @@ export async function preparePrintUpi(orderId: string): Promise<{ paid: true } |
     .map((id) => ({ id, label: upiAppLabels[id] })) : [];
 
   return {
-    paid: false, testMode, apps,
+    paid: false, testMode, apps, amount: amount / 100,
     start(app, finished) {
       let active = true;
       function finish(result: PaymentResult) {
@@ -121,7 +124,7 @@ export async function preparePrintUpi(orderId: string): Promise<{ paid: true } |
 
       if (testMode) {
         new Razorpay({
-          ...options, name: "PaperFlow", description: "Print ticket " + ticket,
+          ...options, name: "PaperFlow", description: ticket ? "Print ticket " + ticket : "Print order",
           handler: onSuccess, modal: { ondismiss: () => finish("dismissed") },
         }).open();
         return () => { active = false; };

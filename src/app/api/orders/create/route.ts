@@ -2,15 +2,15 @@ import { adminDb } from "@/lib/firebase-admin";
 import { collections, maxFileBytes, maxFiles, uploadRoot } from "@/lib/collections";
 import { apiError, documentId, RequestError, requireUser } from "@/lib/server-access";
 import { shopObject } from "@/lib/order-files";
-import { writePrintOrder, type PrintOrderFile } from "@/lib/create-print-order";
+import { writePrintOrder, type PrintOrderDraft, type PrintOrderFile } from "@/lib/create-print-order";
 import { selectedPrintPages } from "@/lib/order-selection";
 import { PDFDocument } from "pdf-lib";
 import { randomUUID } from "node:crypto";
 import { layoutPrintOptions, parsePrintLayout } from "@/lib/print-layout";
 import { hasPrintablePages, makeLaidOutDocument } from "@/lib/laid-out-document";
-import { amountInPaise, razorpayConfig } from "@/lib/print-payments";
+import { amountInPaise, onlineCheckoutEnabled, printPaymentRef, razorpayConfig, razorpayMode } from "@/lib/print-payments";
 import { calculatePrice, getSelectedPageNumbers } from "@/lib/utils";
-import type { DocumentReference } from "firebase-admin/firestore";
+import { FieldValue, type DocumentReference } from "firebase-admin/firestore";
 
 export const maxDuration = 60;
 
@@ -21,6 +21,7 @@ export async function POST(request: Request) {
   let saved = false;
   let renderShopId = "";
   let committing: DocumentReference | undefined;
+  let finalOrderRef: DocumentReference | undefined;
   try {
     const user = await requireUser(request);
     const body = await request.json();
@@ -31,7 +32,7 @@ export async function POST(request: Request) {
     const { color, sides } = body;
     const layout = body.layout == null ? null : parsePrintLayout(body.layout);
     if (body.layout != null && !layout) throw new RequestError(400, "Check your print layout and try again.");
-    const online = razorpayConfig()?.shopId === shopId;
+    const online = await onlineCheckoutEnabled(shopId);
     if (body.online === true && !online) throw new RequestError(409, "Online payment is unavailable. Reload the shop page.");
     if (!Number.isInteger(copies) || copies < 1 || copies > 100 ||
         !["bw", "color"].includes(color) || !["single", "duplex"].includes(sides) ||
@@ -40,12 +41,17 @@ export async function POST(request: Request) {
     }
 
     const orderRef = adminDb.collection(collections.orders).doc(`${user.uid}_${submissionId}`);
+    finalOrderRef = orderRef;
     const shopRef = adminDb.collection(collections.shops).doc(shopId);
+    const draftRef = printPaymentRef(orderRef.id);
     const existing = (await orderRef.get()).data();
     if (existing) {
       if (existing.shopId !== shopId) throw new RequestError(409, "This submission was already used.");
       return Response.json({ orderId: orderRef.id, ticketNumber: existing.ticketNumber, amount: existing.amount, paymentMode: existing.paymentMode });
     }
+    const draft = (await draftRef.get()).get("draft");
+    if (draft?.shopId === shopId) return Response.json({ orderId: orderRef.id, amount: draft.price.total, paymentMode: "online", pendingPayment: true });
+    if (draft) throw new RequestError(409, "This submission was already used.");
     const shop = (await shopRef.get()).data();
     if (!shop || shop.isBlocked || shop.is_blocked || !(shop.isOpen ?? shop.is_open ?? true)) {
       throw new RequestError(409, "This print shop is currently closed.");
@@ -122,40 +128,54 @@ export async function POST(request: Request) {
     }
 
     const counter = adminDb.collection(collections.counters).doc(`shop_${shopId}`);
-    committing = orderRef;
+    committing = online ? draftRef : orderRef;
     const result = await adminDb.runTransaction(async (tx) => {
-      const [known, currentShop, sequence] = await Promise.all([tx.get(orderRef), tx.get(shopRef), tx.get(counter)]);
+      const [known, pending, currentShop, sequence] = await Promise.all([tx.get(orderRef), tx.get(draftRef), tx.get(shopRef), tx.get(counter)]);
       if (known.exists) {
         if (known.get("shopId") !== shopId) throw new RequestError(409, "This submission was already used.");
         return { ticketNumber: known.get("ticketNumber"), amount: known.get("amount"), paymentMode: known.get("paymentMode"), created: false };
+      }
+      const existingDraft = pending.get("draft");
+      if (existingDraft) {
+        if (existingDraft.shopId !== shopId) throw new RequestError(409, "This submission was already used.");
+        return { amount: existingDraft.price.total, paymentMode: "online", pendingPayment: true, created: false };
       }
       const shop = currentShop.data();
       if (!shop || shop.isBlocked || shop.is_blocked || !(shop.isOpen ?? shop.is_open ?? true)) {
         throw new RequestError(409, "This print shop is currently closed.");
       }
       const totalPages = printFiles.reduce((total, file) => total + file.pageCount, 0);
-      const amount = amountInPaise(calculatePrice(shop.rateBw ?? shop.rate_bw ?? 2, shop.rateColor ?? shop.rate_color ?? 10,
-        shop.duplexDiscount ?? 0.15, color, sides, totalPages, copies).total);
+      const price = calculatePrice(shop.rateBw ?? shop.rate_bw ?? 2, shop.rateColor ?? shop.rate_color ?? 10,
+        shop.duplexDiscount ?? 0.15, color, sides, totalPages, copies);
+      const amount = amountInPaise(price.total);
       if (online && (!Number.isSafeInteger(amount) || amount < 100)) {
         throw new RequestError(422, "Online payments require a total of at least ₹1.");
       }
-      const ticket = writePrintOrder(tx, orderRef, counter, sequence.get("current"), shop, {
+      const order: PrintOrderDraft = {
         shopId, customerUid: user.uid, files: printFiles, copies, color, sides,
         ...(online && { paymentMode: "online" }),
         ...(layout && { printPaper: layoutPrintOptions(layout), sourcePaths: files.map((file) => file.path) }),
         notes: typeof body.notes === "string" ? body.notes.trim().slice(0, 500) : "",
-      });
-      return { ...ticket, paymentMode: online ? "online" : undefined, created: true };
+      };
+      if (online) {
+        tx.create(draftRef, { shopId, amount, providerMode: razorpayMode(razorpayConfig()!.keyId), draft: { ...order, price: { ...price, total: amount / 100 } }, createdAt: FieldValue.serverTimestamp() });
+        return { amount: amount / 100, paymentMode: "online", pendingPayment: true, created: true };
+      }
+      const ticket = writePrintOrder(tx, orderRef, counter, sequence.get("current"), shop, order);
+      return { ...ticket, created: true };
     });
     saved = result.created;
     committing = undefined;
-    return Response.json({ orderId: orderRef.id, ticketNumber: result.ticketNumber, amount: result.amount, paymentMode: result.paymentMode });
+    return Response.json({ orderId: orderRef.id, ticketNumber: result.ticketNumber, amount: result.amount, paymentMode: result.paymentMode, pendingPayment: result.pendingPayment });
   } catch (error) { return apiError(error); }
   finally {
     if (!saved && renderedPaths.length) {
       // A network error after Firestore commits must not remove the paid order's files.
       const committed = committing && await committing.get().catch(() => null);
-      if (committed !== null && !committed?.get("files")?.some((file: PrintOrderFile) => renderedPaths.includes(file.path))) {
+      const finalOrder = committing && finalOrderRef && committing.path !== finalOrderRef.path
+        ? await finalOrderRef.get().catch(() => null) : undefined;
+      const committedFiles: PrintOrderFile[] | undefined = committed?.get("files") ?? committed?.get("draft.files") ?? finalOrder?.get("files");
+      if (committed !== null && finalOrder !== null && !committedFiles?.some((file) => renderedPaths.includes(file.path))) {
         await Promise.allSettled(renderedPaths.map((path) => shopObject(path, renderShopId).delete({ ignoreNotFound: true })));
       }
     }
